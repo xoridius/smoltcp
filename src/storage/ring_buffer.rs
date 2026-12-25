@@ -2,12 +2,17 @@
 // these functions may have side effects, and it's implemented by [RFC 1940].
 // [RFC 1940]: https://github.com/rust-lang/rust/issues/43302
 
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+use alloc::vec::Vec;
 use core::cmp;
 use managed::ManagedSlice;
 
 use crate::storage::Resettable;
 
 use super::{Empty, Full};
+
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+use super::memory_pool::{Charge, MIN_CAPACITY, MemoryPool};
 
 /// A ring buffer.
 ///
@@ -28,6 +33,20 @@ pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
     read_at: usize,
     length: usize,
+    /// How the storage may grow. `None` if its size is fixed.
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    growth: Option<Growth>,
+}
+
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+#[derive(Debug)]
+struct Growth {
+    /// The capacity of an idle buffer.
+    initial: usize,
+    max: usize,
+    /// The largest step while the pool is under pressure.
+    chunk: usize,
+    charge: Charge,
 }
 
 impl<'a, T: 'a> RingBuffer<'a, T> {
@@ -42,6 +61,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             storage: storage.into(),
             read_at: 0,
             length: 0,
+            #[cfg(feature = "socket-tcp-dynamic-buffer")]
+            growth: None,
         }
     }
 
@@ -54,6 +75,16 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
         self.storage.len()
+    }
+
+    /// Return the largest capacity that the ring buffer can grow to.
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn max_capacity(&self) -> usize {
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        if let Some(growth) = &self.growth {
+            return growth.max;
+        }
+        self.capacity()
     }
 
     /// Clear the ring buffer, and reset every element.
@@ -108,6 +139,93 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// additional checks to ensure the capacity is not zero.
     fn get_idx_unchecked(&self, idx: usize) -> usize {
         (self.read_at + idx) % self.capacity()
+    }
+}
+
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+impl RingBuffer<'_, u8> {
+    /// Create a ring buffer whose capacity can grow from `initial` to `max` octets.
+    pub(crate) fn new_dynamic(initial: usize, max: usize, chunk: usize, pool: MemoryPool) -> Self {
+        let initial = initial.min(max);
+        let mut buffer = RingBuffer {
+            growth: Some(Growth {
+                initial,
+                max,
+                chunk,
+                charge: Charge::new(pool),
+            }),
+            ..RingBuffer::new(Vec::new())
+        };
+        if !buffer.set_capacity(initial) {
+            buffer.set_capacity(initial.min(MIN_CAPACITY));
+        }
+        buffer
+    }
+
+    /// Return the capacity after the next [`grow`](Self::grow), if it can grow now.
+    ///
+    /// The capacity doubles, but with smaller steps while the pool is under pressure.
+    fn next_capacity(&self) -> Option<usize> {
+        let growth = self.growth.as_ref()?;
+        let current = self.capacity();
+        let step = if growth.charge.pool().under_pressure() {
+            growth.chunk.min(current)
+        } else {
+            current
+        };
+        let next = (current + step).max(MIN_CAPACITY).min(growth.max);
+        (next > current && growth.charge.can_resize(next)).then_some(next)
+    }
+
+    pub(crate) fn can_grow(&self) -> bool {
+        self.next_capacity().is_some()
+    }
+
+    /// Increase the capacity by one step, if possible.
+    pub(crate) fn grow(&mut self) {
+        if let Some(capacity) = self.next_capacity() {
+            self.set_capacity(capacity);
+        }
+    }
+
+    /// Go back to the initial capacity if the buffer is empty.
+    pub(crate) fn shrink(&mut self) {
+        if let Some(&Growth { initial, .. }) = self.growth.as_ref()
+            && self.is_empty()
+            && initial < self.capacity()
+        {
+            self.set_capacity(initial);
+        }
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.growth
+            .as_ref()
+            .is_some_and(|growth| growth.charge.pool().under_pressure())
+    }
+
+    /// Replace the storage. A smaller capacity is only allowed if the buffer is empty.
+    ///
+    /// This fails if the pool does not allow the new capacity.
+    fn set_capacity(&mut self, capacity: usize) -> bool {
+        if !self
+            .growth
+            .as_mut()
+            .is_some_and(|growth| growth.charge.resize(capacity))
+        {
+            return false;
+        }
+        let mut storage = Vec::with_capacity(capacity);
+        if capacity > self.capacity() {
+            // Also copy the unallocated part, where TCP keeps out-of-order data.
+            let (end, start) = self.storage.split_at(self.read_at);
+            storage.extend_from_slice(start);
+            storage.extend_from_slice(end);
+        }
+        storage.resize(capacity, 0);
+        self.storage = storage.into();
+        self.read_at = 0;
+        true
     }
 }
 
@@ -799,5 +917,75 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    mod dynamic {
+        use super::*;
+
+        #[test]
+        fn growth_keeps_all_octets_in_place() {
+            let mut ring = RingBuffer::new_dynamic(4096, 8192, 1024, MemoryPool::new(1 << 20));
+            // Move the start to the middle, so that the content wraps around.
+            assert_eq!(ring.enqueue_slice(&[0; 3000]), 3000);
+            ring.dequeue_allocated(3000);
+            assert_eq!(ring.enqueue_slice(&[1; 2000]), 2000);
+            assert_eq!(ring.write_unallocated(100, &[2; 1000]), 1000);
+            ring.grow();
+            assert_eq!(ring.capacity(), 8192);
+            assert_eq!(ring.len(), 2000);
+            ring.enqueue_unallocated(1100);
+            let mut data = [0; 3100];
+            assert_eq!(ring.dequeue_slice(&mut data), 3100);
+            assert_eq!(data[..2000], [1; 2000]);
+            assert_eq!(data[2100..], [2; 1000]);
+        }
+
+        #[test]
+        fn pool_counts_the_capacity_of_all_buffers() {
+            let pool = MemoryPool::new(64 * 1024);
+            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, 1024, pool.clone());
+            let mut a = buffer(8192);
+            let b = buffer(16384);
+            assert_eq!(pool.used(), 24576);
+            a.grow();
+            assert_eq!(a.capacity(), 16384);
+            // Not empty: nothing is released.
+            a.enqueue_slice(b"x");
+            a.shrink();
+            assert_eq!(pool.used(), 32768);
+            a.clear();
+            a.shrink();
+            assert_eq!(a.capacity(), 8192);
+            assert_eq!(pool.used(), 24576);
+            a = buffer(1024);
+            assert_eq!(pool.used(), 16384 + 1024);
+            drop((a, b));
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn growth_is_slower_under_pressure_and_stops_at_the_budget() {
+            let pool = MemoryPool::new(64 * 1024);
+            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, 1024, pool.clone());
+            let mut a = buffer(8192);
+            let _b = buffer(40 * 1024 - 1);
+            a.grow();
+            assert_eq!(a.capacity(), 16384);
+            a.grow();
+            assert_eq!(a.capacity(), 17408);
+            while a.can_grow() {
+                a.grow();
+            }
+            assert_eq!(a.capacity(), 24 * 1024);
+
+            // The minimum is available all the same.
+            let mut c = buffer(0);
+            assert_eq!(c.capacity(), 0);
+            c.grow();
+            assert_eq!(c.capacity(), 4096);
+            assert!(!c.can_grow());
+            assert_eq!(buffer(8192).capacity(), 4096);
+        }
     }
 }

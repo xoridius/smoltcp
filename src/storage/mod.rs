@@ -6,10 +6,14 @@ or `alloc` crates being available, and heap-allocated memory.
 */
 
 mod assembler;
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+mod memory_pool;
 mod packet_buffer;
 mod ring_buffer;
 
 pub use self::assembler::Assembler;
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+pub use self::memory_pool::MemoryPool;
 pub use self::packet_buffer::{PacketBuffer, PacketMetadata};
 pub use self::ring_buffer::RingBuffer;
 

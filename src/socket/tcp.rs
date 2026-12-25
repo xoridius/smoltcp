@@ -20,6 +20,9 @@ use crate::wire::{
 
 mod congestion;
 
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+pub use crate::storage::MemoryPool;
+
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
 }
@@ -596,6 +599,23 @@ pub struct Socket<'a> {
     synack_paused: bool,
 }
 
+/// Sizes in octets for [`Socket::new_dynamic`].
+#[cfg(feature = "socket-tcp-dynamic-buffer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DynamicBufferConfig {
+    /// The capacity of a new receive buffer, which is also the first window.
+    pub rx_initial: u32,
+    /// The largest capacity of the receive buffer. It sets the window scale.
+    pub rx_max: u32,
+    /// The capacity of a new or idle transmit buffer. It can be 0.
+    pub tx_initial: u32,
+    /// The largest capacity of the transmit buffer.
+    pub tx_max: u32,
+    /// The largest growth step while the pool is under pressure. Otherwise the capacity doubles.
+    pub grow_chunk: u32,
+}
+
 const DEFAULT_MSS: usize = 536;
 
 /// Minimum MSS we accept from the remote, same value as Linux's `TCP_MIN_SND_MSS`.
@@ -615,7 +635,7 @@ impl<'a> Socket<'a> {
         T: Into<SocketBuffer<'a>>,
     {
         let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
-        let rx_capacity = rx_buffer.capacity();
+        let rx_capacity = rx_buffer.max_capacity();
 
         // From RFC 1323:
         // [...] the above constraints imply that 2 * the max window size must be less
@@ -672,6 +692,26 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "socket-tcp-pause-synack")]
             synack_paused: false,
         }
+    }
+
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    /// Create a socket with buffers that grow on demand and share the budget of a pool.
+    ///
+    /// Without a pool, the buffers can always grow to their maximum.
+    pub fn new_dynamic(config: DynamicBufferConfig, pool: Option<MemoryPool>) -> Socket<'a> {
+        let pool = pool.unwrap_or_else(|| MemoryPool::new(usize::MAX));
+        let buffer = |initial: u32, max: u32| {
+            SocketBuffer::new_dynamic(
+                initial as usize,
+                max as usize,
+                config.grow_chunk as usize,
+                pool.clone(),
+            )
+        };
+        Socket::new(
+            buffer(config.rx_initial, config.rx_max),
+            buffer(config.tx_initial, config.tx_max),
+        )
     }
 
     /// Enable or disable TCP Timestamp.
@@ -999,7 +1039,7 @@ impl<'a> Socket<'a> {
 
     fn reset(&mut self) {
         let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            mem::size_of::<usize>() * 8 - self.rx_buffer.max_capacity().leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -1313,6 +1353,10 @@ impl<'a> Socket<'a> {
             return false;
         }
 
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        if self.tx_buffer.is_full() {
+            return self.tx_buffer.can_grow();
+        }
         !self.tx_buffer.is_full()
     }
 
@@ -1340,6 +1384,11 @@ impl<'a> Socket<'a> {
     {
         if !self.may_send() {
             return Err(SendError::InvalidState);
+        }
+
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        if self.tx_buffer.is_full() {
+            self.tx_buffer.grow();
         }
 
         let old_length = self.tx_buffer.len();
@@ -1447,6 +1496,15 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
+    }
+
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    /// Like [recv](#method.recv), but the result cannot borrow from the buffer.
+    pub fn recv_with<F, R>(&mut self, f: F) -> Result<R, RecvError>
+    where
+        F: for<'b> FnOnce(&'b mut [u8]) -> (usize, R),
+    {
+        self.recv(f)
     }
 
     /// Dequeue a sequence of received octets, and fill a slice from it.
@@ -2205,6 +2263,11 @@ impl<'a> Socket<'a> {
             );
             self.tx_buffer.dequeue_allocated(ack_len);
 
+            #[cfg(feature = "socket-tcp-dynamic-buffer")]
+            if self.tx_buffer.under_pressure() {
+                self.tx_buffer.shrink();
+            }
+
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
             self.tx_waker.wake();
@@ -2693,6 +2756,8 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_keep_alive(cx.now()) {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
+            #[cfg(feature = "socket-tcp-dynamic-buffer")]
+            self.tx_buffer.shrink();
         } else if self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
         } else if self.timer.should_close(cx.now()) {
@@ -2992,6 +3057,19 @@ impl<'a> Socket<'a> {
         }
 
         // We've sent a packet successfully, so we can update the internal state now.
+
+        // The remote had used up the window (RFC 9293 section 3.8.6.2.2) and the application has
+        // read the data, so the window limits the speed. The next segment offers a larger one.
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        if !self.rx_fin_received
+            && self.rx_buffer.len() <= self.rx_buffer.capacity() / 2
+            && let Some(window) = self.last_scaled_window()
+            && (window as usize) << self.remote_win_shift
+                < self.remote_mss.min(self.rx_buffer.capacity() / 2)
+        {
+            self.rx_buffer.grow();
+        }
+
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -10842,5 +10920,159 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    // Buffers that grow on demand.
+
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    mod dynamic {
+        use super::*;
+
+        const CONFIG: DynamicBufferConfig = DynamicBufferConfig {
+            rx_initial: 4096,
+            rx_max: 256 * 1024,
+            tx_initial: 0,
+            tx_max: 32 * 1024,
+            grow_chunk: 16 * 1024,
+        };
+
+        fn socket(pool: &MemoryPool) -> TestSocket {
+            let mut s = super::socket();
+            s.socket = Socket::new_dynamic(CONFIG, Some(pool.clone()));
+            s.set_ack_delay(None);
+            s.set_nagle_enabled(false);
+            s.set_keep_alive(Some(Duration::from_secs(15)));
+            s.listen(LOCAL_PORT).unwrap();
+            send!(
+                s,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: None,
+                    window_len: 65535,
+                    window_scale: Some(0),
+                    max_seg_size: Some(1000),
+                    ..SEND_TEMPL
+                }
+            );
+            recv!(
+                s,
+                [TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: LOCAL_SEQ,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    window_len: 4096,
+                    window_scale: Some(3),
+                    max_seg_size: Some(BASE_MSS),
+                    ..RECV_TEMPL
+                }]
+            );
+            send!(s, ack(0, 0));
+            assert_eq!(s.state, State::Established);
+            s
+        }
+
+        /// The remote has sent `sent` octets and received `received` octets.
+        fn ack(sent: usize, received: usize) -> TcpRepr<'static> {
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + sent,
+                ack_number: Some(LOCAL_SEQ + 1 + received),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        }
+
+        fn data(sent: usize, payload: &[u8]) -> TcpRepr<'_> {
+            TcpRepr {
+                payload,
+                ..ack(sent, 0)
+            }
+        }
+
+        /// Dispatch until nothing is left, and return the last window in octets.
+        fn window(s: &mut TestSocket, millis: i64) -> usize {
+            let mut window = None;
+            let mut sent = true;
+            while sent {
+                sent = false;
+                let TestSocket { socket, cx } = s;
+                cx.set_now(Instant::from_millis(millis));
+                socket
+                    .dispatch(cx, |_, _, (_, repr)| {
+                        sent = true;
+                        window = Some((repr.window_len as usize) << 3);
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+            }
+            window.unwrap()
+        }
+
+        #[test]
+        fn idle_connection_holds_the_initial_capacity() {
+            let pool = MemoryPool::new(1 << 20);
+            let mut s = socket(&pool);
+            assert_eq!(pool.used(), 4096);
+
+            // A short request and a response.
+            send!(s, data(0, &[0; 500]));
+            s.recv(|data| (data.len(), ())).unwrap();
+            assert!(s.can_send());
+            assert_eq!(s.send_slice(&[1; 1000]), Ok(1000));
+            window(&mut s, 0);
+            send!(s, ack(500, 1000));
+            assert_eq!(pool.used(), 8192);
+            window(&mut s, 15_000);
+            assert_eq!(pool.used(), 4096);
+
+            assert_eq!(s.send_slice(&[1; 1000]), Ok(1000));
+            drop(s);
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn receive_buffer_grows_when_the_window_is_the_limit() {
+            let pool = MemoryPool::new(1 << 20);
+            let mut s = socket(&pool);
+            send!(s, data(0, &[0; 4096]));
+            // The application has not read the data: a larger buffer would not help.
+            assert_eq!(window(&mut s, 0), 0);
+            assert_eq!(s.recv_capacity(), 4096);
+            s.recv(|data| (data.len(), ())).unwrap();
+            assert_eq!(window(&mut s, 0), 8192);
+            // The remote does not use the window: no growth.
+            send!(s, data(4096, &[0; 4096]));
+            s.recv(|data| (data.len(), ())).unwrap();
+            assert_eq!(window(&mut s, 0), 8192);
+            assert_eq!(s.recv_capacity(), 8192);
+        }
+
+        #[test]
+        fn receive_buffer_does_not_grow_while_the_device_is_busy() {
+            let mut s = socket(&MemoryPool::new(1 << 20));
+            send!(s, data(0, &[0; 4096]));
+            window(&mut s, 0);
+            s.recv(|data| (data.len(), ())).unwrap();
+            for _ in 0..10 {
+                let TestSocket { socket, cx } = &mut s;
+                socket.dispatch(cx, |_, _, _| Err(())).unwrap_err();
+            }
+            assert_eq!(s.recv_capacity(), 4096);
+        }
+
+        #[test]
+        fn exhausted_pool_does_not_stop_a_connection() {
+            let pool = MemoryPool::new(0);
+            let mut s = socket(&pool);
+            for i in 0..3 {
+                assert_eq!(s.send_slice(&[1; 5000]), Ok(4096));
+                assert!(!s.can_send());
+                window(&mut s, 0);
+                send!(s, ack(0, 4096 * (i + 1)));
+                // An empty transmit buffer goes back to the pool at once.
+                assert_eq!(pool.used(), 4096);
+                assert!(s.can_send());
+            }
+        }
     }
 }

@@ -74,6 +74,8 @@ defmt = ["dep:defmt", "heapless/defmt"]
 "socket-udp" = ["socket"]
 "socket-tcp" = ["socket"]
 "socket-tcp-pause-synack" = ["socket-tcp"]
+# TCP buffers that grow on demand and share a memory budget.
+"socket-tcp-dynamic-buffer" = ["socket-tcp", "alloc"]
 "socket-icmp" = ["socket"]
 "socket-dhcpv4" = ["socket", "medium-ethernet", "proto-dhcpv4"]
 "socket-dns" = ["socket", "proto-dns"]
