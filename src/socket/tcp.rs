@@ -2537,7 +2537,8 @@ impl<'a> Socket<'a> {
     fn delayed_ack_expired(&self, timestamp: Instant) -> bool {
         match self.ack_delay_timer {
             AckDelayTimer::Idle => true,
-            AckDelayTimer::Waiting(t) => t <= timestamp,
+            // No later segment can carry the ACK of the remote's FIN.
+            AckDelayTimer::Waiting(t) => t <= timestamp || self.state == State::TimeWait,
             AckDelayTimer::Immediate => true,
         }
     }
@@ -10815,5 +10816,31 @@ mod test {
             payload: &b"abcdef"[..],
             ..RECV_TEMPL
         }]);
+    }
+
+    #[test]
+    fn test_ack_of_data_with_fin_is_not_delayed() {
+        let mut s = socket_fin_wait_2();
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::TimeWait);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3 + 1),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
     }
 }
