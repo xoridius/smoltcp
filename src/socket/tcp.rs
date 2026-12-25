@@ -2065,7 +2065,10 @@ impl<'a> Socket<'a> {
             // reason is TCP simultaneous open).
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
-                self.tuple = None;
+                // Nothing of this connection may reach the next one.
+                let listen_endpoint = self.listen_endpoint;
+                self.reset();
+                self.listen_endpoint = listen_endpoint;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -11071,5 +11074,39 @@ mod test {
                 assert!(s.can_send());
             }
         }
+    }
+
+    #[test]
+    fn test_listen_again_after_rst() {
+        let mut s = socket_listen();
+        let syn = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: None,
+            ..SEND_TEMPL
+        };
+        send!(s, time 0, syn);
+        // The SYN|ACK is sent twice.
+        for time in [0, 1000] {
+            recv(&mut s, Instant::from_millis(time), |repr| {
+                assert_eq!(repr.unwrap().control, TcpControl::Syn)
+            });
+        }
+        send!(s, time 1001, TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.state, State::Listen);
+        // The next connection has a lower sequence number.
+        send!(s, time 1002, TcpRepr {
+            seq_number: REMOTE_SEQ - 1000,
+            ..syn
+        });
+        recv(&mut s, Instant::from_millis(1002), |repr| {
+            assert_eq!(repr.unwrap().ack_number, Some(REMOTE_SEQ - 1000 + 1))
+        });
+        assert_eq!(s.recovery, Recovery::None);
     }
 }
