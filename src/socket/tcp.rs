@@ -2102,10 +2102,11 @@ impl<'a> Socket<'a> {
                 if let Some(max_seg_size) = repr.max_seg_size {
                     // Treat a zero MSS as if the option were absent, like Linux does.
                     if max_seg_size != 0 {
+                        let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                         self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
                         self.congestion_controller
                             .inner_mut()
-                            .set_mss(self.remote_mss);
+                            .set_mss(self.remote_mss.min(local_mss));
                     }
                 }
 
@@ -2156,10 +2157,11 @@ impl<'a> Socket<'a> {
                 if let Some(max_seg_size) = repr.max_seg_size {
                     // Treat a zero MSS as if the option were absent, like Linux does.
                     if max_seg_size != 0 {
+                        let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                         self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
                         self.congestion_controller
                             .inner_mut()
-                            .set_mss(self.remote_mss);
+                            .set_mss(self.remote_mss.min(local_mss));
                     }
                 }
 
@@ -11324,5 +11326,78 @@ mod test {
         recv(&mut s, Instant::from_millis(1), |repr| {
             assert_eq!(repr.unwrap().payload, b"aaaa")
         });
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    fn sent_before_first_ack(s: &mut TestSocket, time: i64) -> Vec<usize> {
+        s.send_slice(&[0; 65536]).unwrap();
+        s.cx.set_now(Instant::from_millis(time));
+        let TestSocket { socket, cx } = s;
+        let mut sizes = Vec::new();
+        loop {
+            let mut size = None;
+            socket
+                .dispatch(cx, |_, _, (_, repr)| {
+                    size = Some(repr.payload.len());
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            match size {
+                Some(size) => sizes.push(size),
+                None => break sizes,
+            }
+        }
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn test_initial_window_with_smaller_local_mss() {
+        let mut s = socket_with_buffer_sizes(65536, 64);
+        s.set_nagle_enabled(false);
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_len: 65535,
+                window_scale: Some(4),
+                max_seg_size: Some(65495),
+                ..SEND_TEMPL
+            }
+        );
+        recv(&mut s, Instant::from_millis(0), |_| ());
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(sent_before_first_ack(&mut s, 0), [BASE_MSS as usize; 10]);
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn test_initial_window_after_lost_syn() {
+        let mut s = socket_syn_sent_with_buffer_sizes(65536, 64);
+        s.set_nagle_enabled(false);
+        for time in [0, 1000] {
+            recv(&mut s, Instant::from_millis(time), |repr| {
+                assert_eq!(repr.unwrap().control, TcpControl::Syn)
+            });
+        }
+        send!(s, time 1001, TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 65535,
+            max_seg_size: Some(1000),
+            ..SEND_TEMPL
+        });
+        assert_eq!(sent_before_first_ack(&mut s, 1002), [1000]);
     }
 }

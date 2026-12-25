@@ -109,7 +109,12 @@ impl Controller for Reno {
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
         // RFC 6928 initial window. The MSS is known before the first data segment is sent.
-        self.cwnd = (10 * mss).min((2 * mss).max(14_600));
+        self.cwnd = if self.in_rto_recovery {
+            // The SYN was lost.
+            mss
+        } else {
+            (10 * mss).min((2 * mss).max(14_600))
+        };
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
