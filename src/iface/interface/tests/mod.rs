@@ -299,3 +299,138 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert_eq!(reply, None);
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
+
+/// Sockets are only polled when they changed or a timer expired, and segments find their socket
+/// through a hint.
+#[cfg(all(
+    feature = "socket-tcp",
+    feature = "medium-ip",
+    feature = "proto-ipv4",
+    feature = "alloc"
+))]
+mod tcp_connections {
+    use super::*;
+    use crate::iface::SocketHandle;
+    use crate::socket::tcp::{Socket, SocketBuffer, State};
+
+    const ADDR: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+
+    struct Host {
+        iface: Interface,
+        device: Loopback,
+        sockets: SocketSet<'static>,
+        now: Instant,
+    }
+
+    impl Host {
+        fn new() -> Host {
+            let mut device = Loopback::new(Medium::Ip);
+            let config = Config::new(HardwareAddress::Ip);
+            let mut iface = Interface::new(config, &mut device, Instant::ZERO);
+            iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ADDR.into(), 24)).unwrap());
+            Host {
+                iface,
+                device,
+                sockets: SocketSet::new(vec![]),
+                now: Instant::ZERO,
+            }
+        }
+
+        fn poll_once(&mut self) -> PollResult {
+            self.iface
+                .poll(self.now, &mut self.device, &mut self.sockets)
+        }
+
+        fn poll(&mut self) {
+            while self.poll_once() == PollResult::SocketStateChanged {}
+        }
+
+        /// Return both ends of a new connection from `port`.
+        fn connect(&mut self, port: u16) -> (SocketHandle, SocketHandle) {
+            let buffer = || SocketBuffer::new(vec![0; 1024]);
+            let mut server = Socket::new(buffer(), buffer());
+            server.listen(80).unwrap();
+            let server = self.sockets.add(server);
+            let client = self.sockets.add(Socket::new(buffer(), buffer()));
+            self.sockets
+                .get_mut::<Socket>(client)
+                .connect(self.iface.context(), (ADDR, 80), port)
+                .unwrap();
+            self.poll();
+            for handle in [client, server] {
+                let socket = self.sockets.get_mut::<Socket>(handle);
+                socket.set_nagle_enabled(false);
+                assert_eq!(socket.state(), State::Established);
+            }
+            (client, server)
+        }
+
+        fn send(&mut self, from: SocketHandle, to: SocketHandle, data: &[u8]) {
+            let socket = self.sockets.get_mut::<Socket>(from);
+            assert_eq!(socket.send_slice(data), Ok(data.len()));
+            self.poll();
+            let mut received = [0; 64];
+            let len = self.sockets.get_mut::<Socket>(to).recv_slice(&mut received);
+            assert_eq!(&received[..len.unwrap()], data);
+        }
+    }
+
+    #[test]
+    fn data_reaches_its_connection() {
+        let mut host = Host::new();
+        // The hash of the ports is the same for all of them.
+        let a = host.connect(50_000);
+        let b = host.connect(50_000 + 1024);
+        for _ in 0..2 {
+            host.send(a.0, a.1, b"to a");
+            host.send(b.0, b.1, b"to b");
+            host.send(b.1, b.0, b"from b");
+            host.send(a.1, a.0, b"from a");
+        }
+        host.sockets.remove(a.0);
+        host.sockets.remove(a.1);
+        host.send(b.1, b.0, b"from b");
+        // Takes the slots of the first connection.
+        let c = host.connect(50_000 + 2048);
+        assert_eq!(c.1, a.0);
+        host.send(c.1, c.0, b"from c");
+        host.send(b.0, b.1, b"to b");
+    }
+
+    #[test]
+    fn timers_of_an_idle_connection_expire() {
+        let mut host = Host::new();
+        let (client, server) = host.connect(50_000);
+        host.now += Duration::from_secs(1);
+        host.poll();
+        assert_eq!(host.iface.poll_at(host.now, &host.sockets), None);
+
+        let socket = host.sockets.get_mut::<Socket>(client);
+        socket.set_keep_alive(Some(Duration::from_secs(15)));
+        socket.set_timeout(Some(Duration::from_secs(60)));
+        // The other end is gone, so only the timers of the client are left.
+        host.sockets.remove(server);
+        let mut polls = 0;
+        while host.sockets.get::<Socket>(client).state() == State::Established {
+            host.poll_once();
+            host.device = Loopback::new(Medium::Ip);
+            if let Some(at) = host.iface.poll_at(host.now, &host.sockets) {
+                host.now = host.now.max(at);
+            }
+            polls += 1;
+            assert!(polls < 100);
+        }
+        assert!(host.now <= Instant::from_secs(62));
+    }
+
+    #[test]
+    fn idle_connection_closes_when_its_address_is_removed() {
+        let mut host = Host::new();
+        let (client, _) = host.connect(50_000);
+        host.now += Duration::from_secs(1);
+        host.poll();
+        host.iface.update_ip_addrs(|addrs| addrs.clear());
+        host.poll();
+        assert_eq!(host.sockets.get::<Socket>(client).state(), State::Closed);
+    }
+}

@@ -2,7 +2,7 @@ use core::fmt;
 use managed::ManagedSlice;
 
 use super::socket_meta::Meta;
-use crate::socket::{AnySocket, Socket};
+use crate::socket::{AnySocket, PollAt, Socket};
 
 /// Opaque struct with space for storing one socket.
 ///
@@ -22,6 +22,16 @@ impl<'a> SocketStorage<'a> {
 pub(crate) struct Item<'a> {
     pub(crate) meta: Meta,
     pub(crate) socket: Socket<'a>,
+    /// Until then, the socket has nothing to send. Every mutable access from outside of
+    /// `Interface::socket_egress` sets it to `Now`.
+    pub(crate) poll_at: PollAt,
+}
+
+impl<'a> Item<'a> {
+    fn socket_mut(&mut self) -> &mut Socket<'a> {
+        self.poll_at = PollAt::Now;
+        &mut self.socket
+    }
 }
 
 /// A handle, identifying a socket in an Interface.
@@ -43,6 +53,8 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
+    /// The state of the interface addresses that the sockets were last polled with.
+    pub(crate) ip_addrs_version: u32,
 }
 
 impl<'a> SocketSet<'a> {
@@ -52,7 +64,10 @@ impl<'a> SocketSet<'a> {
         SocketsT: Into<ManagedSlice<'a, SocketStorage<'a>>>,
     {
         let sockets = sockets.into();
-        SocketSet { sockets }
+        SocketSet {
+            sockets,
+            ip_addrs_version: 0,
+        }
     }
 
     /// Add a socket to the set, and return its handle.
@@ -66,7 +81,11 @@ impl<'a> SocketSet<'a> {
             let mut meta = Meta::default();
             meta.handle = handle;
             *slot = SocketStorage {
-                inner: Some(Item { meta, socket }),
+                inner: Some(Item {
+                    meta,
+                    socket,
+                    poll_at: PollAt::Now,
+                }),
             };
             handle
         }
@@ -111,7 +130,7 @@ impl<'a> SocketSet<'a> {
     /// or the socket has the wrong type.
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
         match self.sockets[handle.0].inner.as_mut() {
-            Some(item) => T::downcast_mut(&mut item.socket)
+            Some(item) => T::downcast_mut(item.socket_mut())
                 .expect("handle refers to a socket of a wrong type"),
             None => panic!("handle does not refer to a valid socket"),
         }
@@ -136,7 +155,28 @@ impl<'a> SocketSet<'a> {
 
     /// Get a mutable iterator to the inner sockets.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
-        self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
+        self.items_mut().map(|i| (i.meta.handle, i.socket_mut()))
+    }
+
+    /// Iterate every socket of one type in this set.
+    #[allow(unused)] // unused depending on which sockets are enabled
+    pub(crate) fn iter_type_mut<'s, T: AnySocket<'a> + 's>(
+        &'s mut self,
+    ) -> impl Iterator<Item = &'s mut T> {
+        self.items_mut()
+            .filter(|i| T::downcast(&i.socket).is_some())
+            .filter_map(|i| T::downcast_mut(i.socket_mut()))
+    }
+
+    /// Find the first socket of one type that accepts a packet.
+    #[allow(unused)] // unused depending on which sockets are enabled
+    pub(crate) fn find_mut<T: AnySocket<'a>>(
+        &mut self,
+        mut accepts: impl FnMut(&T) -> bool,
+    ) -> Option<&mut T> {
+        self.items_mut()
+            .find(|i| T::downcast(&i.socket).is_some_and(&mut accepts))
+            .and_then(|i| T::downcast_mut(i.socket_mut()))
     }
 
     /// Iterate every socket in this set.

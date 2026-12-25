@@ -146,6 +146,8 @@ pub struct InterfaceInner {
     tag: u16,
     ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
     any_ip: bool,
+    /// Changes whenever `ip_addrs` or `any_ip` change.
+    ip_addrs_version: u32,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_enabled: bool,
     #[cfg(feature = "proto-ipv6-slaac")]
@@ -275,6 +277,7 @@ impl Interface {
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
+                ip_addrs_version: 0,
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
@@ -397,6 +400,7 @@ impl Interface {
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
         f(&mut self.inner.ip_addrs);
+        self.inner.ip_addrs_version = self.inner.ip_addrs_version.wrapping_add(1);
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
@@ -432,6 +436,7 @@ impl Interface {
     /// packets addressed to that prefix.
     pub fn set_any_ip(&mut self, any_ip: bool) {
         self.inner.any_ip = any_ip;
+        self.inner.ip_addrs_version = self.inner.ip_addrs_version.wrapping_add(1);
     }
 
     /// Get whether AnyIP is enabled.
@@ -603,7 +608,14 @@ impl Interface {
         let mut res = sockets
             .items()
             .filter_map(|item| {
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
+                debug_assert!(
+                    item.poll_at == PollAt::Now
+                        || item.poll_at == item.socket.poll_at(&mut self.inner)
+                );
+                let socket_poll_at = match item.poll_at {
+                    PollAt::Now => item.socket.poll_at(&mut self.inner),
+                    poll_at => poll_at,
+                };
                 match item.meta.poll_at(
                     socket_poll_at,
                     |ip_addr| self.inner.has_neighbor(&ip_addr),
@@ -721,8 +733,18 @@ impl Interface {
             Dispatch,
         }
 
+        // A TCP socket closes when the interface loses its address.
+        if sockets.ip_addrs_version != self.inner.ip_addrs_version {
+            sockets.ip_addrs_version = self.inner.ip_addrs_version;
+            sockets.iter_mut().for_each(drop);
+        }
+
         let mut result = PollResult::None;
         for item in sockets.items_mut() {
+            if item.poll_at > PollAt::Time(self.inner.now) {
+                continue;
+            }
+
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -818,6 +840,10 @@ impl Interface {
                         self.inner.now,
                         neighbor_addr.expect("non-IP response packet"),
                     );
+                }
+                Ok(()) if neighbor_addr.is_none() => {
+                    // The socket had nothing to send.
+                    item.poll_at = item.socket.poll_at(&mut self.inner);
                 }
                 Ok(()) => {}
             }
@@ -971,10 +997,7 @@ impl InterfaceInner {
         let mut handled_by_raw_socket = false;
 
         // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
+        for raw_socket in sockets.iter_type_mut::<raw::Socket>() {
             if raw_socket.accepts(ip_repr) {
                 raw_socket.process(self, ip_repr, ip_payload);
                 handled_by_raw_socket = true;
