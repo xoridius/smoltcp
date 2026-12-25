@@ -604,7 +604,7 @@ pub struct Socket<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct DynamicBufferConfig {
-    /// The capacity of a new receive buffer, which is also the first window.
+    /// The capacity of a new receive buffer, which is also the first window. At least 4096.
     pub rx_initial: u32,
     /// The largest capacity of the receive buffer. It sets the window scale.
     pub rx_max: u32,
@@ -709,7 +709,8 @@ impl<'a> Socket<'a> {
             )
         };
         Socket::new(
-            buffer(config.rx_initial, config.rx_max),
+            // An empty receive buffer would never open the window.
+            buffer(config.rx_initial.max(4096), config.rx_max),
             buffer(config.tx_initial, config.tx_max),
         )
     }
@@ -1047,6 +1048,11 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        {
+            self.tx_buffer.shrink();
+            self.rx_buffer.shrink();
+        }
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -3069,8 +3075,11 @@ impl<'a> Socket<'a> {
         // The remote had used up the window (RFC 9293 section 3.8.6.2.2) and the application has
         // read the data, so the window limits the speed. The next segment offers a larger one.
         #[cfg(feature = "socket-tcp-dynamic-buffer")]
-        if !self.rx_fin_received
-            && self.rx_buffer.len() <= self.rx_buffer.capacity() / 2
+        if matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        ) && self.rx_buffer.len() <= self.rx_buffer.capacity() / 2
+            && self.rx_buffer.capacity() >> self.remote_win_shift <= u16::MAX as usize
             && let Some(window) = self.last_scaled_window()
             && (window as usize) << self.remote_win_shift
                 < self.remote_mss.min(self.rx_buffer.capacity() / 2)
@@ -11083,6 +11092,57 @@ mod test {
                 assert_eq!(pool.used(), 4096);
                 assert!(s.can_send());
             }
+        }
+
+        #[test]
+        fn receive_buffer_stays_within_the_window_field() {
+            let mut s = super::socket();
+            s.socket = Socket::new_dynamic(
+                DynamicBufferConfig {
+                    rx_initial: 0,
+                    ..CONFIG
+                },
+                None,
+            );
+            s.listen(LOCAL_PORT).unwrap();
+            send!(
+                s,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: None,
+                    window_scale: None,
+                    ..SEND_TEMPL
+                }
+            );
+            let mut sent = 0;
+            for i in 0..20 {
+                let window = window(&mut s, i * 100) >> 3;
+                send(
+                    &mut s,
+                    Instant::from_millis(i * 100),
+                    &data(sent, &vec![0; window]),
+                );
+                sent += window;
+                s.recv(|data| (data.len(), ())).unwrap();
+            }
+            assert_eq!(s.recv_capacity(), 65536);
+        }
+
+        #[test]
+        fn reused_socket_starts_small() {
+            let pool = MemoryPool::new(1 << 20);
+            let mut s = socket(&pool);
+            send!(s, data(0, &[0; 4096]));
+            window(&mut s, 0);
+            s.recv(|data| (data.len(), ())).unwrap();
+            window(&mut s, 0);
+            s.send_slice(&[0; 100]).unwrap();
+            assert_eq!(pool.used(), 8192 + 4096);
+            s.abort();
+            window(&mut s, 0);
+            s.listen(LOCAL_PORT).unwrap();
+            assert_eq!(pool.used(), 4096);
         }
     }
 
