@@ -1380,3 +1380,46 @@ fn large_rx_max_grows_until_window_advertisable() {
         s.recv_capacity()
     );
 }
+
+#[test]
+fn payload_after_fin_in_last_ack_is_ignored() {
+    // The final ACK of LAST-ACK must not carry data, because the peer has
+    // already sent its FIN. By then the receive buffer is released, while the
+    // last advertised window still admits the segment.
+    let mut s = dyn_socket_established(fixed_equivalent_config(64, 64), None);
+    s.send_slice(b"abcdef").unwrap();
+    recv!(s, time 1000, Ok(TcpRepr {
+        seq_number: LOCAL_SEQ + 1,
+        ack_number: Some(REMOTE_SEQ + 1),
+        payload:    &b"abcdef"[..],
+        ..RECV_TEMPL
+    }));
+    send!(s, time 1010, TcpRepr {
+        control:    TcpControl::Fin,
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1),
+        ..SEND_TEMPL
+    });
+    recv(&mut s, Instant::from_millis(1015), |r| assert!(r.is_ok()));
+    s.close();
+    send!(s, time 1020, TcpRepr {
+        seq_number: REMOTE_SEQ + 1 + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + 6),
+        ..SEND_TEMPL
+    });
+    recv!(s, time 1030, Ok(TcpRepr {
+        control:    TcpControl::Fin,
+        seq_number: LOCAL_SEQ + 1 + 6,
+        ack_number: Some(REMOTE_SEQ + 1 + 1),
+        ..RECV_TEMPL
+    }));
+    assert_eq!(s.rx_buffer.capacity(), 0);
+
+    send!(s, time 1040, TcpRepr {
+        seq_number: REMOTE_SEQ + 1 + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + 6 + 1),
+        payload:    &b"late"[..],
+        ..SEND_TEMPL
+    });
+    assert_eq!(s.state, State::Closed);
+}

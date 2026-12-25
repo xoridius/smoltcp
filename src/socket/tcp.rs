@@ -2414,6 +2414,14 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        // RFC 9293 (3.10.7.4, seventh): after the remote's FIN, ignore segment
+        // text. The receive buffer may already be released at this point.
+        let payload = if self.flags.contains(Flags::RX_FIN_RECEIVED) {
+            &[][..]
+        } else {
+            payload
+        };
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
