@@ -2,7 +2,7 @@
 
 Based on upstream `main` at `9061cfc` (after v0.13.1). `git log upstream/main..` shows the patches, one logical change each, and `git diff upstream/main -- src` the total.
 
-The fork serves many TCP connections in a process with little memory. The remote end is the kernel of the same device, so round trips are short, and loss comes in bursts when the tunnel drops packets.
+The fork serves many TCP connections in a process with little memory. The remote end is the kernel of the same device, so round trips are short, and loss comes in bursts when the tunnel drops packets. The caller finds the socket of a segment itself and calls it directly; it does not use `Interface::poll` or `SocketSet`.
 
 ## What differs and why
 
@@ -18,10 +18,8 @@ The fork serves many TCP connections in a process with little memory. The remote
 | Payload after the remote's FIN is ignored | It was delivered to the application | `process()` |
 | LAST-ACK processes window updates while data is queued | The end of a response could wait for 60 s | `process()` |
 | The ACK in TIME-WAIT is not delayed | The application can remove the socket before the timer expires | `delayed_ack_expired()` |
-| Feature `socket-tcp-dynamic-buffer`: `Socket::new_dynamic`, `DynamicBufferConfig`, `MemoryPool`, `Socket::recv_with` | An idle connection holds 4 KiB instead of its largest buffers | `storage/memory_pool.rs`, `storage/ring_buffer.rs`, hooks in `socket/tcp.rs` |
-| `Item::poll_at`: a socket with nothing to send is skipped | Every poll ran the dispatch code of every socket several times | `iface/socket_set.rs`, `socket_egress()` |
-| `SocketSet::hints`: segments find their socket by a hash of the ports | Every segment was compared with every socket | `iface/socket_set.rs`, `process_tcp()` |
-| DNS `poll_at()` includes the timeout of the query | A skipped socket would fail the query too late | `socket/dns.rs` |
+| Feature `socket-tcp-dynamic-buffer`: `Socket::new_dynamic`, `DynamicBufferConfig`, `MemoryPool`, `Socket::shrink_send_buffer` | An idle connection holds 4 KiB instead of its largest buffers | `storage/memory_pool.rs`, `storage/ring_buffer.rs`, hooks in `socket/tcp.rs` |
+| `accepts`, `process`, `dispatch`, `poll_at`, `rst_reply` and `window_to_update` of `tcp::Socket` are public, with `socket::PollAt` | `Interface::poll` compares every segment with every socket and asks every socket on every poll. A caller with a hash table and a queue of the changed sockets does neither | `socket/tcp.rs`, `socket/mod.rs` |
 
 ## Rules that must hold
 
@@ -29,7 +27,6 @@ The fork serves many TCP connections in a process with little memory. The remote
 - The storage of a growing buffer changes only in `RingBuffer::set_capacity`, which also changes its charge. Dropping the buffer returns the charge.
 - The receive buffer of an open connection never shrinks, because the right edge of the window must not move left. The window scale follows from its largest size.
 - Every buffer may hold 4096 octets, even if the pool is exhausted. So the pool can exceed its budget by at most 8 KiB per connection.
-- Outside of `socket_egress()`, a socket is changed only through `Item::socket_mut()`, which clears its `poll_at`. `Interface::poll_at()` checks the stored value in debug builds.
 
 ## Checks
 
@@ -37,7 +34,7 @@ With the latest stable Rust, for the features that the change touches and for th
 
 ```sh
 cargo test
-cargo test --no-default-features --features std,log,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,socket-tcp,socket-udp,socket-tcp-cubic,auto-icmp-echo-reply,socket-tcp-dynamic-buffer
+cargo test --no-default-features --features std,log,medium-ip,proto-ipv4,proto-ipv6,socket-tcp,socket-tcp-cubic,socket-tcp-dynamic-buffer
 cargo test --release --features _netsim netsim
 cargo clippy --tests --examples --features socket-tcp-cubic,socket-tcp-reno,socket-tcp-dynamic-buffer -- -D warnings
 cargo check --no-default-features --features medium-ip,proto-ipv4,proto-ipv6,socket-tcp,socket-udp
@@ -45,10 +42,8 @@ cargo check --no-default-features --features medium-ip,proto-ipv4,proto-ipv6,soc
 
 `ci.sh` has the complete list of upstream's feature sets. The fork adds no unsafe code; if that changes, run its tests with Miri.
 
-`examples/tcp_profile.rs` shows the cost per octet, per poll and per idle connection, and the time to recover from lost segments. Its header explains how to run it.
-
 ## Taking changes from upstream
 
 1. `git fetch upstream && git merge upstream/main`. For a conflict, take upstream's version first, then ask whether the patch is still needed.
 2. Remove a patch when upstream has the same behaviour. Its tests tell: they fail without the patch.
-3. Run the checks, update the commit at the top of this file, and compare the profile with the previous commit.
+3. Run the checks and update the commit at the top of this file.

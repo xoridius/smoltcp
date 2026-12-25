@@ -1381,6 +1381,12 @@ impl<'a> Socket<'a> {
         self.tx_buffer.capacity()
     }
 
+    /// Release the memory of the transmit buffer if it is empty. It grows again on demand.
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    pub fn shrink_send_buffer(&mut self) {
+        self.tx_buffer.shrink();
+    }
+
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
@@ -1505,15 +1511,6 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
-    }
-
-    #[cfg(feature = "socket-tcp-dynamic-buffer")]
-    /// Like [recv](#method.recv), but the result cannot borrow from the buffer.
-    pub fn recv_with<F, R>(&mut self, f: F) -> Result<R, RecvError>
-    where
-        F: for<'b> FnOnce(&'b mut [u8]) -> (usize, R),
-    {
-        self.recv(f)
     }
 
     /// Dequeue a sequence of received octets, and fill a slice from it.
@@ -1643,7 +1640,8 @@ impl<'a> Socket<'a> {
         (ip_reply_repr, reply_repr)
     }
 
-    pub(crate) fn rst_reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+    /// The reply to a segment that belongs to no socket. A RST gets no reply.
+    pub fn rst_reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         debug_assert!(repr.control != TcpControl::Rst);
 
         let (ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
@@ -1739,7 +1737,8 @@ impl<'a> Socket<'a> {
         Some(self.ack_reply(ip_repr, repr))
     }
 
-    pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
+    /// Whether [process](#method.process) takes the segment.
+    pub fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
         if self.state == State::Closed {
             return false;
         }
@@ -1769,7 +1768,12 @@ impl<'a> Socket<'a> {
         }
     }
 
-    pub(crate) fn process(
+    /// Process a segment that the socket [accepts](#method.accepts), and return the reply to it,
+    /// if any.
+    ///
+    /// `process`, [dispatch](#method.dispatch) and [poll_at](#method.poll_at) are for callers that
+    /// find the socket of a segment themselves, and use an `Interface` only for its `Context`.
+    pub fn process(
         &mut self,
         cx: &mut Context,
         ip_repr: &IpRepr,
@@ -2665,7 +2669,7 @@ impl<'a> Socket<'a> {
     /// more data can be sent. According to the Linux kernel implementation, "significant" means
     /// doubling the receive window. The Linux kernel implementation can be found at
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
-    fn window_to_update(&self) -> bool {
+    pub fn window_to_update(&self) -> bool {
         match self.state {
             State::SynSent
             | State::SynReceived
@@ -2683,7 +2687,8 @@ impl<'a> Socket<'a> {
         }
     }
 
-    pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+    /// Call `emit` with the next segment to send, if any. If `emit` fails, the next call tries again.
+    pub fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
@@ -2783,8 +2788,6 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_keep_alive(cx.now()) {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
-            #[cfg(feature = "socket-tcp-dynamic-buffer")]
-            self.tx_buffer.shrink();
         } else if self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
         } else if self.timer.should_close(cx.now()) {
@@ -3140,8 +3143,9 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// When to call [dispatch](#method.dispatch) next, if nothing else changes the socket.
     #[allow(clippy::if_same_then_else)]
-    pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
+    pub fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
@@ -11057,10 +11061,12 @@ mod test {
             window(&mut s, 0);
             send!(s, ack(500, 1000));
             assert_eq!(pool.used(), 8192);
-            window(&mut s, 15_000);
+            s.shrink_send_buffer();
             assert_eq!(pool.used(), 4096);
 
             assert_eq!(s.send_slice(&[1; 1000]), Ok(1000));
+            s.shrink_send_buffer();
+            assert_eq!(s.send_queue(), 1000);
             drop(s);
             assert_eq!(pool.used(), 0);
         }

@@ -302,10 +302,6 @@ path = "utils/packet2pcap.rs"
 required-features = ["std"]
 
 [[example]]
-name = "tcp_profile"
-required-features = ["std", "medium-ip", "proto-ipv4", "socket-tcp-cubic", "socket-tcp-dynamic-buffer"]
-
-[[example]]
 name = "tcpdump"
 required-features = ["std", "phy-raw_socket", "proto-ipv4"]
 
