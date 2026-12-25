@@ -6,17 +6,17 @@ name: Test
 jobs:
   tests:
     runs-on: ubuntu-22.04
-    needs: [check-msrv, consumer-check, test-msrv, test-stable, clippy, test-netsim, check-apple, test-macos-arm64]
+    needs: [check-stable, consumer-check, test-stable, clippy, test-netsim, check-apple, test-macos-arm64]
     steps:
       - name: Done
         run: exit 0
 
-  check-msrv:
+  check-stable:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Run Checks MSRV
-        run: ./ci.sh check msrv
+      - name: Run Checks stable
+        run: ./ci.sh check stable
 
   check-apple:
     runs-on: ubuntu-22.04
@@ -41,13 +41,6 @@ jobs:
         run: test "$(uname -m)" = arm64
       - name: Run rootless constrained-memory gate
         run: TRACE=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/apple-native ./ci.sh ios-full-gate
-
-  test-msrv:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run Tests MSRV
-        run: ./ci.sh test msrv
 
   clippy:
     runs-on: ubuntu-22.04

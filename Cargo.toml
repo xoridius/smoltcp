@@ -2,7 +2,7 @@
 name = "smoltcp"
 version = "0.13.1"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.101"
 authors = ["whitequark <whitequark@whitequark.org>"]
 description = "A TCP/IP stack designed for bare-metal, real-time systems without requiring a heap."
 documentation = "https://docs.rs/smoltcp/"

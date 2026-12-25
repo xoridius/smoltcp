@@ -8,7 +8,6 @@ fi
 
 export DEFMT_LOG=trace
 
-MSRV="1.91.0"
 IOS_FEATURES="alloc,medium-ip,proto-ipv4,proto-ipv6,socket-udp,socket-tcp,socket-tcp-dynamic-buffer,socket-tcp-cubic"
 TUNNEL_STATIC_FEATURES="std,libc,log,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,socket-tcp,socket-udp,socket-tcp-cubic,auto-icmp-echo-reply"
 TUNNEL_DYNAMIC_FEATURES="$TUNNEL_STATIC_FEATURES,socket-tcp-dynamic-buffer"
@@ -16,7 +15,6 @@ TUNNEL_CONSUMER_FEATURES="std,log,medium-ip,proto-ipv4,proto-ipv4-fragmentation,
 HOST_PHY_FEATURES="phy-raw_socket,phy-tuntap_interface,medium-ip,medium-ethernet,proto-ipv4,socket-raw"
 
 RUSTC_VERSIONS=(
-    "$MSRV"
     "stable"
     "nightly"
 )
@@ -62,8 +60,8 @@ usage() {
 usage: ./ci.sh <command> [args]
 
 Core commands:
-  check [msrv|stable|nightly]   Cargo check matrix.
-  test [msrv|stable|nightly]    Cargo test matrix.
+  check [stable|nightly]        Cargo check matrix.
+  test [stable|nightly]         Cargo test matrix.
   clippy                        Clippy on tests/examples.
   build_16bit                   Nightly build-std check for 16-bit pointers.
   coverage                      cargo-llvm-cov matrix.
@@ -156,10 +154,10 @@ check() {
 }
 
 clippy() {
-    rustup toolchain install $MSRV
-    rustup component add clippy --toolchain=$MSRV
-    cargo +$MSRV clippy --tests --examples -- -D warnings
-    cargo +$MSRV clippy --tests --examples --features socket-tcp-dynamic-buffer -- -D warnings
+    rustup toolchain install stable
+    rustup component add clippy --toolchain=stable
+    cargo +stable clippy --tests --examples -- -D warnings
+    cargo +stable clippy --tests --examples --features socket-tcp-dynamic-buffer -- -D warnings
 }
 
 build_16bit() {
@@ -182,7 +180,6 @@ coverage() {
 version_arg() {
     case "${1:-}" in
         "") return 1 ;;
-        msrv) printf '%s\n' "$MSRV" ;;
         *) printf '%s\n' "$1" ;;
     esac
 }

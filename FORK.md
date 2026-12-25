@@ -171,7 +171,7 @@ cargo +nightly bench --bench bench
 tools/upstream-delta.sh
 ```
 
-`./ci.sh all` is the portable core matrix: MSRV, stable, and nightly tests and
+`./ci.sh all` is the portable core matrix: stable and nightly tests and
 checks, Clippy, the 16-bit build, coverage, and serialized NoControl/Reno/CUBIC
 netsim. It deliberately excludes Apple cross-builds, performance, fuzz, Miri,
 and documentation.
