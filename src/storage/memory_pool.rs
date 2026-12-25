@@ -38,11 +38,6 @@ impl MemoryPool {
     pub fn used(&self) -> usize {
         self.0.used.load(Ordering::Relaxed)
     }
-
-    /// Whether three quarters of the budget are in use.
-    pub(super) fn under_pressure(&self) -> bool {
-        self.used() >= self.budget() / 4 * 3
-    }
 }
 
 /// The part of a pool that belongs to one buffer. It goes back to the pool on drop.
@@ -55,10 +50,6 @@ pub(super) struct Charge {
 impl Charge {
     pub fn new(pool: MemoryPool) -> Charge {
         Charge { pool, octets: 0 }
-    }
-
-    pub fn pool(&self) -> &MemoryPool {
-        &self.pool
     }
 
     /// Whether [`resize`](Self::resize) to a larger size would succeed.

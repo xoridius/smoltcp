@@ -45,7 +45,6 @@ struct Growth {
     initial: usize,
     max: usize,
     /// The largest step while the pool is under pressure.
-    chunk: usize,
     charge: Charge,
 }
 
@@ -145,13 +144,12 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 #[cfg(feature = "socket-tcp-dynamic-buffer")]
 impl RingBuffer<'_, u8> {
     /// Create a ring buffer whose capacity can grow from `initial` to `max` octets.
-    pub(crate) fn new_dynamic(initial: usize, max: usize, chunk: usize, pool: MemoryPool) -> Self {
+    pub(crate) fn new_dynamic(initial: usize, max: usize, pool: MemoryPool) -> Self {
         let initial = initial.min(max);
         let mut buffer = RingBuffer {
             growth: Some(Growth {
                 initial,
                 max,
-                chunk,
                 charge: Charge::new(pool),
             }),
             ..RingBuffer::new(Vec::new())
@@ -163,17 +161,10 @@ impl RingBuffer<'_, u8> {
     }
 
     /// Return the capacity after the next [`grow`](Self::grow), if it can grow now.
-    ///
-    /// The capacity doubles, but with smaller steps while the pool is under pressure.
     fn next_capacity(&self) -> Option<usize> {
         let growth = self.growth.as_ref()?;
         let current = self.capacity();
-        let step = if growth.charge.pool().under_pressure() {
-            growth.chunk.min(current)
-        } else {
-            current
-        };
-        let next = (current + step).max(MIN_CAPACITY).min(growth.max);
+        let next = (2 * current).max(MIN_CAPACITY).min(growth.max);
         (next > current && growth.charge.can_resize(next)).then_some(next)
     }
 
@@ -181,7 +172,7 @@ impl RingBuffer<'_, u8> {
         self.next_capacity().is_some()
     }
 
-    /// Increase the capacity by one step, if possible.
+    /// Double the capacity, if possible.
     pub(crate) fn grow(&mut self) {
         if let Some(capacity) = self.next_capacity() {
             self.set_capacity(capacity);
@@ -196,12 +187,6 @@ impl RingBuffer<'_, u8> {
         {
             self.set_capacity(initial);
         }
-    }
-
-    pub(crate) fn under_pressure(&self) -> bool {
-        self.growth
-            .as_ref()
-            .is_some_and(|growth| growth.charge.pool().under_pressure())
     }
 
     /// Replace the storage. A smaller capacity is only allowed if the buffer is empty.
@@ -925,7 +910,7 @@ mod test {
 
         #[test]
         fn growth_keeps_all_octets_in_place() {
-            let mut ring = RingBuffer::new_dynamic(4096, 8192, 1024, MemoryPool::new(1 << 20));
+            let mut ring = RingBuffer::new_dynamic(4096, 8192, MemoryPool::new(1 << 20));
             // Move the start to the middle, so that the content wraps around.
             assert_eq!(ring.enqueue_slice(&[0; 3000]), 3000);
             ring.dequeue_allocated(3000);
@@ -944,7 +929,7 @@ mod test {
         #[test]
         fn pool_counts_the_capacity_of_all_buffers() {
             let pool = MemoryPool::new(64 * 1024);
-            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, 1024, pool.clone());
+            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, pool.clone());
             let mut a = buffer(8192);
             let b = buffer(16384);
             assert_eq!(pool.used(), 24576);
@@ -965,19 +950,14 @@ mod test {
         }
 
         #[test]
-        fn growth_is_slower_under_pressure_and_stops_at_the_budget() {
-            let pool = MemoryPool::new(64 * 1024);
-            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, 1024, pool.clone());
+        fn growth_stops_at_the_budget() {
+            let pool = MemoryPool::new(24 * 1024);
+            let buffer = |initial| RingBuffer::new_dynamic(initial, 1 << 20, pool.clone());
             let mut a = buffer(8192);
-            let _b = buffer(40 * 1024 - 1);
+            let _b = buffer(8192);
             a.grow();
             assert_eq!(a.capacity(), 16384);
-            a.grow();
-            assert_eq!(a.capacity(), 17408);
-            while a.can_grow() {
-                a.grow();
-            }
-            assert_eq!(a.capacity(), 24 * 1024);
+            assert!(!a.can_grow());
 
             // The minimum is available all the same.
             let mut c = buffer(0);

@@ -614,8 +614,6 @@ pub struct DynamicBufferConfig {
     pub tx_initial: u32,
     /// The largest capacity of the transmit buffer.
     pub tx_max: u32,
-    /// The largest growth step while the pool is under pressure. Otherwise the capacity doubles.
-    pub grow_chunk: u32,
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -704,12 +702,7 @@ impl<'a> Socket<'a> {
     pub fn new_dynamic(config: DynamicBufferConfig, pool: Option<MemoryPool>) -> Socket<'a> {
         let pool = pool.unwrap_or_else(|| MemoryPool::new(usize::MAX));
         let buffer = |initial: u32, max: u32| {
-            SocketBuffer::new_dynamic(
-                initial as usize,
-                max as usize,
-                config.grow_chunk as usize,
-                pool.clone(),
-            )
+            SocketBuffer::new_dynamic(initial as usize, max as usize, pool.clone())
         };
         Socket::new(
             // An empty receive buffer would never open the window.
@@ -2286,11 +2279,6 @@ impl<'a> Socket<'a> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
-
-            #[cfg(feature = "socket-tcp-dynamic-buffer")]
-            if self.tx_buffer.under_pressure() {
-                self.tx_buffer.shrink();
-            }
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -11016,7 +11004,6 @@ mod test {
             rx_max: 256 * 1024,
             tx_initial: 0,
             tx_max: 32 * 1024,
-            grow_chunk: 16 * 1024,
         };
 
         fn socket(pool: &MemoryPool) -> TestSocket {
@@ -11154,8 +11141,6 @@ mod test {
                 assert!(!s.can_send());
                 window(&mut s, 0);
                 send!(s, ack(0, 4096 * (i + 1)));
-                // An empty transmit buffer goes back to the pool at once.
-                assert_eq!(pool.used(), 4096);
                 assert!(s.can_send());
             }
         }
