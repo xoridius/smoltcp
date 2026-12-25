@@ -244,6 +244,8 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        // RFC 6928 initial window. The MSS is known before the first data segment is sent.
+        self.cwnd = (10 * mss).min((2 * mss).max(14_600));
         self.recompute_k();
     }
 
@@ -645,5 +647,14 @@ mod test {
             max_err < 0.0005,
             "cube_root({max_err_at}) = {max_err_found}, expected ~{max_err_expected}, rel err {max_err:.3e}"
         );
+    }
+
+    #[test]
+    fn initial_window_follows_rfc_6928() {
+        for (mss, window) in [(1360, 13_600), (1460, 14_600), (8960, 17_920)] {
+            let mut cubic = Cubic::new();
+            cubic.set_mss(mss);
+            assert_eq!(cubic.window(), window);
+        }
     }
 }
