@@ -64,7 +64,11 @@ pub struct SocketSet<'a> {
     hints: [u16; HINTS],
 }
 
-const HINTS: usize = if cfg!(feature = "alloc") { 1024 } else { 1 };
+const HINTS: usize = if cfg!(all(feature = "std", feature = "socket-tcp")) {
+    1024
+} else {
+    1
+};
 
 impl<'a> SocketSet<'a> {
     /// Create a socket set using the provided storage.
