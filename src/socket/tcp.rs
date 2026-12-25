@@ -1821,11 +1821,9 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
-        } else {
-            window_start
-        };
+        // Free buffer space, which reaches at least as far as every window advertised so far. The
+        // advertised window is rounded down, so its right edge can move to the left.
+        let window_end = window_start + self.rx_buffer.window();
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -1984,13 +1982,16 @@ impl<'a> Socket<'a> {
         let mut control = repr.control;
         control = control.quash_psh();
 
-        // If a FIN is received at the end of the current segment, but
-        // we have a hole in the assembler before the current segment, disregard this FIN.
-        if control == TcpControl::Fin && window_start < segment_start {
+        // If a FIN is received at the end of the current segment, but we have a hole in the
+        // assembler before the current segment or cannot store all of it, disregard this FIN.
+        if control == TcpControl::Fin && (window_start < segment_start || window_end < segment_end)
+        {
             tcp_trace!(
-                "ignoring FIN because we don't have full data yet. window_start={} segment_start={}",
+                "ignoring FIN because we don't have full data yet. window={}..{} segment={}..{}",
                 window_start,
-                segment_start
+                window_end,
+                segment_start,
+                segment_end
             );
             control = TcpControl::None;
         }
@@ -7946,13 +7947,7 @@ mod test {
             })
         );
 
-        // This frees up a byte in the receive buffer. However, the remote shouldn't be aware of
-        // this since no ACKs are sent.
-        s.recv_slice(&mut [0; 1]).unwrap();
-        recv_nothing!(s);
-
-        // Now, if the remote wants to send one byte outside of the receive window that we
-        // previously advertised, it should not succeed.
+        // The remote sends one byte more than the window allows.
         send!(
             s,
             TcpRepr {
@@ -7965,10 +7960,11 @@ mod test {
         );
         recv!(
             s,
+            time 10,
             Ok(TcpRepr {
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 65),
-                window_len: 1, // The last byte isn't accepted.
+                window_len: 0, // The last byte isn't accepted.
                 ..RECV_TEMPL
             })
         );
@@ -10696,5 +10692,105 @@ mod test {
             });
         }
         recv!(s, time 1, [segment_at(0)]);
+    }
+
+    #[test]
+    fn test_data_up_to_an_earlier_window_edge_is_accepted() {
+        let mut s = socket_established();
+        s.remote_win_shift = 2;
+        s.remote_last_win = 16;
+        // The window was 64 octets. The next one is 63 octets, rounded down to 60.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0; 1],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 15,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0; 63],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recv_queue(), 64);
+    }
+
+    #[test]
+    fn test_window_in_syn_is_not_scaled() {
+        let mut s = socket_with_buffer_sizes(64, 256 * 1024);
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv(&mut s, Instant::from_millis(0), |repr| {
+            assert_eq!(repr.unwrap().window_len, 65535)
+        });
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        // Data beyond the receive buffer.
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 256 * 1024,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            },
+        );
+        assert!(s.assembler.is_empty());
+    }
+
+    #[test]
+    fn test_fin_after_cut_payload_is_ignored() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0; 65],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 64),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
     }
 }
