@@ -2818,6 +2818,8 @@ impl<'a> Socket<'a> {
             // with a specified endpoint, it means that the socket was aborted.
             State::Closed => {
                 repr.control = TcpControl::Rst;
+                // The remote ignores a RST below its window.
+                repr.seq_number = repr.seq_number.max(self.ack_seq_number());
             }
 
             // We never transmit anything in the LISTEN state.
@@ -11108,5 +11110,30 @@ mod test {
             assert_eq!(repr.unwrap().ack_number, Some(REMOTE_SEQ - 1000 + 1))
         });
         assert_eq!(s.recovery, Recovery::None);
+    }
+
+    #[test]
+    fn test_rst_after_rto_carries_snd_nxt() {
+        let mut s = socket_after_rto();
+        s.abort();
+        recv(&mut s, Instant::from_millis(1001), |repr| {
+            let repr = repr.unwrap();
+            assert_eq!(repr.control, TcpControl::Rst);
+            assert_eq!(repr.seq_number, LOCAL_SEQ + 1 + 6);
+        });
+    }
+
+    #[test]
+    fn test_rst_during_zero_window_probe_is_inside_the_window() {
+        let mut s = socket_established();
+        s.remote_win_len = 0;
+        s.send_slice(b"abc").unwrap();
+        recv(&mut s, Instant::from_millis(1000), |repr| {
+            assert_eq!(repr.unwrap().payload, b"a")
+        });
+        s.abort();
+        recv(&mut s, Instant::from_millis(1001), |repr| {
+            assert_eq!(repr.unwrap().seq_number, LOCAL_SEQ + 1)
+        });
     }
 }
