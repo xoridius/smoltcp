@@ -2814,6 +2814,8 @@ impl<'a> Socket<'a> {
         if self.remote_win_len == 0
             && !self.tx_buffer.is_empty()
             && (self.timer.is_idle() || ack_len > 0)
+            // Data in flight is covered by the retransmission timer.
+            && self.remote_last_seq == self.local_seq_no
         {
             let delay = self.rtte.retransmission_timeout();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
@@ -3296,7 +3298,12 @@ impl<'a> Socket<'a> {
             // now for whatever reason (like zero window), this avoids an
             // infinite polling loop where `poll_at` returns `Now` but `dispatch`
             // can't actually do anything.
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                let delay = self.rtte.retransmission_timeout();
+                self.timer.set_for_zero_window_probe(cx.now(), delay);
+            } else {
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            }
 
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
@@ -12104,6 +12111,126 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    fn socket_with_lost_segment_after_window_reopens(keep_alive: Option<Duration>) -> TestSocket {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.flags.insert(Flags::LOCAL_HAS_SACK);
+        s.set_keep_alive(keep_alive);
+        if keep_alive.is_some() {
+            recv(&mut s, Instant::from_millis(0), |_| ());
+        }
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 7,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"012345"[..],
+            ..RECV_TEMPL
+        }));
+        // First segment acknowledged, window closed; second segment lost.
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 7),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        // Window opens before the retransmission timeout.
+        send!(s, time 200, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 7),
+            window_len: 64,
+            ..SEND_TEMPL
+        });
+        s
+    }
+
+    #[test]
+    fn lost_data_keeps_a_timer_when_window_closes() {
+        let mut s = socket_with_lost_segment_after_window_reopens(None);
+        let next = s.socket.poll_at(&mut s.cx);
+        assert_ne!(next, PollAt::Ingress, "no timer for the lost segment");
+        recv!(s, time 1200, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 7,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"012345"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn rto_with_closed_window_arms_window_probe() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 1000);
+        let next = s.socket.poll_at(&mut s.cx);
+        assert_ne!(next, PollAt::Ingress, "no probe timer");
+    }
+
+    #[test]
+    fn keep_alive_byte_does_not_replace_lost_data() {
+        let mut s = socket_with_lost_segment_after_window_reopens(Some(Duration::from_secs(15)));
+        let mut sent = std::vec::Vec::new();
+        for i in 0..4 {
+            let now = 200 + 15_000 * (i + 1);
+            for _ in 0..3 {
+                let more = {
+                    s.cx.set_now(Instant::from_millis(now));
+                    let mut got = None;
+                    let TestSocket { socket, cx } = &mut s;
+                    let _ = socket.dispatch(cx, |_, (_, r)| {
+                        got = Some((r.seq_number, r.payload.to_vec()));
+                        Ok::<_, ()>(())
+                    });
+                    got
+                };
+                match more {
+                    Some(x) => sent.push(x),
+                    None => break,
+                }
+            }
+            // The peer stored the byte at +12 as out-of-order data and reports it by SACK.
+            send(
+                &mut s,
+                Instant::from_millis(now + 1),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 7),
+                    window_len: 64,
+                    sack_ranges: [
+                        Some(((LOCAL_SEQ + 12).0 as u32, (LOCAL_SEQ + 13).0 as u32)),
+                        None,
+                        None,
+                    ],
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        let real_last_byte = sent.iter().any(|(q, p)| {
+            *q <= LOCAL_SEQ + 12 && *q + p.len() > LOCAL_SEQ + 12 && p[LOCAL_SEQ + 12 - *q] == b'5'
+        });
+        assert!(
+            real_last_byte,
+            "byte '5' was never sent again; the peer keeps 0x00"
+        );
     }
 
     // =========================================================================================//
