@@ -44,7 +44,6 @@ struct Growth {
     /// The capacity of an idle buffer.
     initial: usize,
     max: usize,
-    /// The largest step while the pool is under pressure.
     charge: Charge,
 }
 
