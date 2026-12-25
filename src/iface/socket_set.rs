@@ -55,7 +55,12 @@ pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
     /// The state of the interface addresses that the sockets were last polled with.
     pub(crate) ip_addrs_version: u32,
+    /// The slot of the last socket that accepted a packet, by packet hash. A wrong entry costs
+    /// a scan.
+    hints: [u16; HINTS],
 }
+
+const HINTS: usize = if cfg!(feature = "alloc") { 1024 } else { 1 };
 
 impl<'a> SocketSet<'a> {
     /// Create a socket set using the provided storage.
@@ -67,6 +72,7 @@ impl<'a> SocketSet<'a> {
         SocketSet {
             sockets,
             ip_addrs_version: 0,
+            hints: [0; HINTS],
         }
     }
 
@@ -169,14 +175,30 @@ impl<'a> SocketSet<'a> {
     }
 
     /// Find the first socket of one type that accepts a packet.
+    ///
+    /// If at most one socket can accept the packet, a `hash` of its ports makes this faster.
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn find_mut<T: AnySocket<'a>>(
         &mut self,
+        hash: Option<u16>,
         mut accepts: impl FnMut(&T) -> bool,
     ) -> Option<&mut T> {
-        self.items_mut()
-            .find(|i| T::downcast(&i.socket).is_some_and(&mut accepts))
-            .and_then(|i| T::downcast_mut(i.socket_mut()))
+        let mut accepts = |slot: &SocketStorage<'a>| {
+            let item = slot.inner.as_ref();
+            item.and_then(|item| T::downcast(&item.socket))
+                .is_some_and(&mut accepts)
+        };
+        let hint = hash.map(|hash| &mut self.hints[hash as usize % HINTS]);
+        let index = match &hint {
+            Some(hint) if self.sockets.get(**hint as usize).is_some_and(&mut accepts) => {
+                **hint as usize
+            }
+            _ => self.sockets.iter().position(accepts)?,
+        };
+        if let Some(hint) = hint {
+            *hint = index as u16;
+        }
+        T::downcast_mut(self.sockets[index].inner.as_mut()?.socket_mut())
     }
 
     /// Iterate every socket in this set.

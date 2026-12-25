@@ -26,7 +26,7 @@ impl InterfaceInner {
 
         #[cfg(feature = "socket-udp")]
         if let Some(udp_socket) =
-            sockets.find_mut::<UdpSocket>(|socket| socket.accepts(self, &ip_repr, &udp_repr))
+            sockets.find_mut::<UdpSocket>(None, |socket| socket.accepts(self, &ip_repr, &udp_repr))
         {
             udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
             return None;
@@ -34,7 +34,7 @@ impl InterfaceInner {
 
         #[cfg(feature = "socket-dns")]
         if let Some(dns_socket) =
-            sockets.find_mut::<DnsSocket>(|socket| socket.accepts(&ip_repr, &udp_repr))
+            sockets.find_mut::<DnsSocket>(None, |socket| socket.accepts(&ip_repr, &udp_repr))
         {
             dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
             return None;
