@@ -2213,15 +2213,22 @@ impl<'a> Socket<'a> {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
+            // RFC 6675 section 2: an ACK that reports data above it is a duplicate ACK, even if it
+            // carries data or changes the window.
+            let reports_gap = repr
+                .sack_ranges
+                .iter()
+                .flatten()
+                .any(|&(_, right)| TcpSeqNumber(right as i32) > ack_number);
+
             match self.local_rx_last_ack {
                 // Duplicate ACK if payload empty and ACK doesn't move send window ->
                 // Increment duplicate ACK count, notify congestion controller and
                 // set for retransmit if we just received the third duplicate ACK
                 Some(last_rx_ack)
-                    if repr.payload.is_empty()
-                        && last_rx_ack == ack_number
+                    if last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
-                        && !is_window_update =>
+                        && (reports_gap || (repr.payload.is_empty() && !is_window_update)) =>
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -10665,5 +10672,29 @@ mod test {
             }
         );
         assert_eq!(s.recv_queue(), 3);
+    }
+
+    #[test]
+    fn test_sack_with_window_update_is_a_dup_ack() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, ack_of(0));
+        s.send_slice(FLIGHT).unwrap();
+        for offset in (0..FLIGHT.len()).step_by(3) {
+            recv!(s, time 0, Ok(segment_at(offset)));
+        }
+        let left = LOCAL_SEQ + 1 + 3;
+        for segments in 1..=3 {
+            send!(s, time 1, TcpRepr {
+                window_len: 256 + segments as u16,
+                sack_ranges: [
+                    Some((left.0 as u32, (left + 3 * segments).0 as u32)),
+                    None,
+                    None,
+                ],
+                ..ack_of(0)
+            });
+        }
+        recv!(s, time 1, [segment_at(0)]);
     }
 }
