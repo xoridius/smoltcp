@@ -2230,7 +2230,7 @@ impl<'a> Socket<'a> {
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
                     return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
-                // Data is outstanding too: process the ACK and its window normally.
+                // Data is queued too: process the ACK and its window normally.
             }
 
             _ => {
@@ -3133,9 +3133,10 @@ impl<'a> Socket<'a> {
 
             let delayed_ack_poll_at = match (want_ack, self.ack_delay_timer) {
                 (false, _) => PollAt::Ingress,
-                (true, AckDelayTimer::Idle) => PollAt::Now,
-                (true, AckDelayTimer::Waiting(t)) => PollAt::Time(t),
-                (true, AckDelayTimer::Immediate) => PollAt::Now,
+                (true, AckDelayTimer::Waiting(t)) if self.state != State::TimeWait => {
+                    PollAt::Time(t)
+                }
+                (true, _) => PollAt::Now,
             };
 
             let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
@@ -10913,6 +10914,7 @@ mod test {
             }
         );
         assert_eq!(s.state, State::TimeWait);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
         recv!(
             s,
             [TcpRepr {

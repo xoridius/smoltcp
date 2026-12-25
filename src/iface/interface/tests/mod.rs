@@ -433,4 +433,20 @@ mod tcp_connections {
         host.poll();
         assert_eq!(host.sockets.get::<Socket>(client).state(), State::Closed);
     }
+
+    #[test]
+    fn poll_at_is_right_after_a_single_egress_pass() {
+        let mut host = Host::new();
+        let (client, _) = host.connect(50_000);
+        let socket = host.sockets.get_mut::<Socket>(client);
+        socket.set_keep_alive(Some(Duration::from_secs(15)));
+        host.now += Duration::from_secs(1);
+        host.poll();
+        host.now = host.iface.poll_at(host.now, &host.sockets).unwrap();
+        // Sends a keep-alive.
+        host.iface
+            .poll_egress(host.now, &mut host.device, &mut host.sockets);
+        let next = host.iface.poll_at(host.now, &host.sockets);
+        assert_eq!(next, Some(host.now + Duration::from_secs(15)));
+    }
 }

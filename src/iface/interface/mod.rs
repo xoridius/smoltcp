@@ -752,6 +752,7 @@ impl Interface {
                 continue;
             }
 
+            item.poll_at = PollAt::Now;
             let mut neighbor_addr = None;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
                 neighbor_addr = Some(response.ip_repr().dst_addr());
