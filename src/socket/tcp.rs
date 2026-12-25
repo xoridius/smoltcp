@@ -1977,6 +1977,9 @@ impl<'a> Socket<'a> {
             }
         }
 
+        // RFC 9293 section 3.10.7.4: ignore segment text after the remote's FIN.
+        let payload = if self.rx_fin_received { &[] } else { payload };
+
         // Disregard control flags we don't care about or shouldn't act on yet.
         let mut control = repr.control;
         control = control.quash_psh();
@@ -10637,5 +10640,30 @@ mod test {
         send!(s, time 2, ack((acked + in_flight) * mss));
         let sent = send_all(&mut s);
         assert!(sent < in_flight, "sent {sent} segments after {in_flight}");
+    }
+
+    #[test]
+    fn test_payload_after_fin_is_ignored() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            }
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 4,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recv_queue(), 3);
     }
 }
