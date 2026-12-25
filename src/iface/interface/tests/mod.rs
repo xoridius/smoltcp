@@ -491,4 +491,19 @@ mod tcp_connections {
         }
         assert!(servers[1] < servers[0]);
     }
+
+    #[test]
+    fn idle_connection_closes_when_the_interface_is_replaced() {
+        let mut host = Host::new();
+        let (client, _) = host.connect(50_000);
+        host.now += Duration::from_secs(1);
+        host.poll();
+        let config = Config::new(HardwareAddress::Ip);
+        host.iface = Interface::new(config, &mut host.device, host.now);
+        let addr = IpCidr::new(IpAddress::v4(10, 0, 0, 2), 24);
+        host.iface
+            .update_ip_addrs(|addrs| addrs.push(addr).unwrap());
+        host.poll();
+        assert_eq!(host.sockets.get::<Socket>(client).state(), State::Closed);
+    }
 }

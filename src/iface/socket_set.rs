@@ -1,8 +1,11 @@
 use core::fmt;
+use heapless::Vec;
 use managed::ManagedSlice;
 
 use super::socket_meta::Meta;
+use crate::config::IFACE_MAX_ADDR_COUNT;
 use crate::socket::{AnySocket, PollAt, Socket};
+use crate::wire::IpCidr;
 
 /// Opaque struct with space for storing one socket.
 ///
@@ -53,8 +56,9 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
-    /// The state of the interface addresses that the sockets were last polled with.
-    pub(crate) ip_addrs_version: u32,
+    /// The addresses of the interface when the sockets were last polled.
+    pub(crate) ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
+    pub(crate) any_ip: bool,
     /// The slot of the last socket that accepted a packet, by packet hash. A wrong entry costs
     /// a scan.
     hints: [u16; HINTS],
@@ -71,7 +75,8 @@ impl<'a> SocketSet<'a> {
         let sockets = sockets.into();
         SocketSet {
             sockets,
-            ip_addrs_version: 0,
+            ip_addrs: Vec::new(),
+            any_ip: false,
             hints: [0; HINTS],
         }
     }

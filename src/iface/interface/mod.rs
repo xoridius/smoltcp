@@ -147,7 +147,6 @@ pub struct InterfaceInner {
     ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
     any_ip: bool,
     /// Changes whenever `ip_addrs` or `any_ip` change.
-    ip_addrs_version: u32,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_enabled: bool,
     #[cfg(feature = "proto-ipv6-slaac")]
@@ -277,7 +276,6 @@ impl Interface {
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
-                ip_addrs_version: 0,
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
@@ -400,7 +398,6 @@ impl Interface {
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
         f(&mut self.inner.ip_addrs);
-        self.inner.ip_addrs_version = self.inner.ip_addrs_version.wrapping_add(1);
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
@@ -436,7 +433,6 @@ impl Interface {
     /// packets addressed to that prefix.
     pub fn set_any_ip(&mut self, any_ip: bool) {
         self.inner.any_ip = any_ip;
-        self.inner.ip_addrs_version = self.inner.ip_addrs_version.wrapping_add(1);
     }
 
     /// Get whether AnyIP is enabled.
@@ -734,8 +730,9 @@ impl Interface {
         }
 
         // A TCP socket closes when the interface loses its address.
-        if sockets.ip_addrs_version != self.inner.ip_addrs_version {
-            sockets.ip_addrs_version = self.inner.ip_addrs_version;
+        if sockets.ip_addrs != self.inner.ip_addrs || sockets.any_ip != self.inner.any_ip {
+            sockets.ip_addrs = self.inner.ip_addrs.clone();
+            sockets.any_ip = self.inner.any_ip;
             sockets.iter_mut().for_each(drop);
         }
 
