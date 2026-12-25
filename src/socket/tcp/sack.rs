@@ -69,6 +69,12 @@ impl SackScoreboard {
         cursor
     }
 
+    /// Offset just past the highest SACKed octet.
+    #[inline]
+    pub(super) fn end(&self) -> usize {
+        self.0.iter_data().last().map_or(0, |(_, end)| end)
+    }
+
     /// Limit a segment so it ends before the next SACKed range.
     #[inline]
     pub(super) fn clamp_segment(&self, cursor: usize, size: usize) -> usize {
@@ -158,6 +164,7 @@ mod tests {
             24,
         );
 
+        assert_eq!(scoreboard.end(), 24);
         assert_eq!(scoreboard.advance_cursor(0), 0);
         assert_eq!(scoreboard.advance_cursor(6), 12);
         assert_eq!(scoreboard.advance_cursor(9), 12);

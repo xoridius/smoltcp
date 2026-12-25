@@ -355,8 +355,8 @@ fn partial_ack_below_recovery_point_with_empty_scoreboard_stays_in_recovery() {
     s.set_congestion_control(CongestionControl::Cubic);
     s.congestion_controller.set_mss(6);
 
-    // Only segment 2 is SACKed. The selective recovery walk retransmits
-    // segments 1 and 3 before a cumulative ACK consumes that sole block.
+    // Only segment 2 is SACKed, so only segment 1 counts as lost. The
+    // cumulative ACK then consumes that sole block and exposes segment 3.
     for t in [1050, 1055, 1060] {
         send!(s, time t, TcpRepr {
             seq_number: REMOTE_SEQ + 1,
@@ -375,12 +375,7 @@ fn partial_ack_below_recovery_point_with_empty_scoreboard_stays_in_recovery() {
         payload:    &b"xxxxxx"[..],
         ..RECV_TEMPL
     }));
-    recv!(s, time 1105, Ok(TcpRepr {
-        seq_number: LOCAL_SEQ + 1 + 12,
-        ack_number: Some(REMOTE_SEQ + 1),
-        payload:    &b"wwwwww"[..],
-        ..RECV_TEMPL
-    }));
+    recv_nothing!(s, time 1105);
 
     let recovery_point = s.recovery_point();
     let cwnd_before_partial_ack = s.congestion_controller.window();
@@ -772,5 +767,47 @@ fn test_sack_recovery_across_sequence_wraparound() {
         ..SEND_TEMPL
     });
     assert!(s.sack_scoreboard.is_empty());
+    assert_eq!(s.tx_buffer.len(), 0);
+}
+
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn test_sack_data_above_highest_block_is_not_resent() {
+    // RFC 6675 NextSeg: segments 3 and 4 were sent after the SACKed segment
+    // 2, so they are in flight, not lost. Unsent data follows the hole.
+    let mut s = socket_with_four_segments_in_flight();
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.set_mss(6);
+    s.send_slice(b"nnnnnn").unwrap();
+    for t in [1050, 1055, 1060] {
+        send!(s, time t, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            sack_ranges: [sack_block(LOCAL_SEQ + 1 + 6, LOCAL_SEQ + 1 + 12), None, None],
+            ..SEND_TEMPL
+        });
+    }
+
+    recv!(s, time 1100, Ok(TcpRepr {
+        seq_number: LOCAL_SEQ + 1,
+        ack_number: Some(REMOTE_SEQ + 1),
+        payload:    &b"xxxxxx"[..],
+        ..RECV_TEMPL
+    }));
+    recv!(s, time 1100, Ok(TcpRepr {
+        seq_number: LOCAL_SEQ + 1 + 24,
+        ack_number: Some(REMOTE_SEQ + 1),
+        payload:    &b"nnnnnn"[..],
+        ..RECV_TEMPL
+    }));
+    recv_nothing!(s, time 1105);
+    assert!(matches!(s.timer, Timer::Retransmit { .. }));
+
+    send!(s, time 1200, TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + 30),
+        ..SEND_TEMPL
+    });
+    assert!(s.recovery_point().is_none());
     assert_eq!(s.tx_buffer.len(), 0);
 }

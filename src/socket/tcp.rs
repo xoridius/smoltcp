@@ -2943,7 +2943,13 @@ impl<'a> Socket<'a> {
         }
         let offset = self.remote_last_seq - self.local_seq_no;
         let advanced = self.sack_scoreboard.advance_cursor(offset);
-        if advanced != offset {
+        if advanced >= self.sack_scoreboard.end() && !self.flags.contains(Flags::RECOVERY_AFTER_RTO)
+        {
+            // RFC 6675 (4, NextSeg rule 1): only data below the highest SACKed
+            // octet counts as lost. Data above it is still in flight, so
+            // continue with unsent data. After an RTO everything is resent.
+            self.remote_last_seq = self.remote_last_seq.max(self.local_seq_next);
+        } else if advanced != offset {
             self.remote_last_seq = self.local_seq_no + advanced;
         }
     }

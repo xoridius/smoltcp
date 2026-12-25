@@ -56,7 +56,8 @@ constructor:
 - Sender SACK ranges are offsets from SND.UNA, bounded by SND.NXT and buffered
   data. Cumulative ACKs rebase the scoreboard. The transmit cursor never rests
   inside a SACKed range, and retransmitted segments stop at the next SACKed
-  range.
+  range. Outside RTO recovery, only data below the highest SACKed octet counts
+  as lost (RFC 6675 NextSeg rule 1).
 - RecoveryPoint is SND.NXT when fast recovery or RTO recovery begins. Partial
   ACKs remain in recovery below it. RTO clears stale SACK state and prioritizes
   the oldest missing data before unsent data.
