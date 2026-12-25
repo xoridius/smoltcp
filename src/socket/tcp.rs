@@ -2378,11 +2378,16 @@ impl<'a> Socket<'a> {
                                 .on_partial_ack(ack_len);
                         }
                         _ => {
-                            if let Recovery::Fast { recover, .. } | Recovery::Timeout { recover } =
-                                self.recovery
-                                && ack_number >= recover
-                            {
-                                self.recovery = Recovery::None;
+                            match self.recovery {
+                                Recovery::Fast { recover, .. } if ack_number >= recover => {
+                                    self.recovery = Recovery::None
+                                }
+                                // Segments that are sent again although the remote has them cause
+                                // duplicate ACKs of `recover` itself.
+                                Recovery::Timeout { recover } if ack_number > recover => {
+                                    self.recovery = Recovery::None
+                                }
+                                _ => {}
                             }
 
                             // Notify of fresh ACK
@@ -11269,5 +11274,29 @@ mod test {
             });
         }
         assert_eq!(s.recovery, Recovery::None);
+    }
+
+    #[test]
+    fn test_no_fast_retransmit_for_segments_sent_again() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, ack_of(0));
+        s.send_slice(FLIGHT).unwrap();
+        for offset in (0..FLIGHT.len()).step_by(3) {
+            recv!(s, time 0, Ok(segment_at(offset)));
+        }
+        // Only the first segment is lost, but the timer sends all of them again.
+        recv!(s, time 1000, Ok(segment_at(0)));
+        send!(s, time 1001, ack_of(FLIGHT.len()));
+        s.send_slice(b"xxxyyy").unwrap();
+        for _ in 0..2 {
+            recv(&mut s, Instant::from_millis(1001), |repr| {
+                assert_eq!(repr.unwrap().payload.len(), 3)
+            });
+        }
+        for _ in 0..3 {
+            send!(s, time 1002, ack_of(FLIGHT.len()));
+        }
+        recv_nothing!(s, time 1002);
     }
 }
