@@ -2,7 +2,7 @@
 name = "smoltcp"
 version = "0.14.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.101"
 authors = ["whitequark <whitequark@whitequark.org>"]
 description = "A TCP/IP stack designed for bare-metal, real-time systems without a heap."
 documentation = "https://docs.rs/smoltcp/"
@@ -300,6 +300,10 @@ required-features = ["_netsim"]
 name = "packet2pcap"
 path = "utils/packet2pcap.rs"
 required-features = ["std"]
+
+[[example]]
+name = "tcp_profile"
+required-features = ["std", "medium-ip", "proto-ipv4", "socket-tcp-cubic", "socket-tcp-dynamic-buffer"]
 
 [[example]]
 name = "tcpdump"
