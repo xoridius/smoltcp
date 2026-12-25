@@ -1898,6 +1898,12 @@ impl<'a> Socket<'a> {
                         net_debug!(
                             "received a keep-alive or window probe packet, will send an ACK"
                         );
+                        // While our window was closed for the remote, it may be an ACK that does not
+                        // know yet that we accepted a probe. Its window ends the probing.
+                        if self.remote_win_len == 0 && repr.control == TcpControl::None {
+                            self.remote_win_len =
+                                (repr.window_len as usize) << self.remote_win_scale.unwrap_or(0);
+                        }
                         false
                     }
                     (true, true) => {
@@ -11136,6 +11142,42 @@ mod test {
         s.abort();
         recv(&mut s, Instant::from_millis(1001), |repr| {
             assert_eq!(repr.unwrap().seq_number, LOCAL_SEQ + 1)
+        });
+    }
+
+    #[test]
+    fn test_window_opens_after_crossing_probes() {
+        let mut s = socket_established();
+        s.remote_win_len = 0;
+        s.send_slice(b"abc").unwrap();
+        recv(&mut s, Instant::from_millis(1000), |repr| {
+            assert_eq!(repr.unwrap().payload, b"a")
+        });
+        // The probe of the remote crosses ours.
+        send(
+            &mut s,
+            Instant::from_millis(1000),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            },
+        );
+        recv(&mut s, Instant::from_millis(1000), |_| ());
+        // The remote does not know that its octet was accepted, and opens the window.
+        send(
+            &mut s,
+            Instant::from_millis(1100),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                ..SEND_TEMPL
+            },
+        );
+        recv(&mut s, Instant::from_millis(1100), |repr| {
+            assert_eq!(repr.unwrap().payload, b"abc")
         });
     }
 }
