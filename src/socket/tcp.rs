@@ -2312,10 +2312,11 @@ impl<'a> Socket<'a> {
                 Some(last_rx_ack)
                     if last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
-                        && (is_new_sack_range
-                            || (sack_range.is_none()
-                                && repr.payload.is_empty()
-                                && !is_window_update)) =>
+                        && if self.remote_has_sack {
+                            is_new_sack_range
+                        } else {
+                            repr.payload.is_empty() && !is_window_update
+                        } =>
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -2380,16 +2381,11 @@ impl<'a> Socket<'a> {
                                 .on_partial_ack(ack_len);
                         }
                         _ => {
-                            match self.recovery {
-                                Recovery::Fast { recover, .. } if ack_number >= recover => {
-                                    self.recovery = Recovery::None
-                                }
-                                // Segments that are sent again although the remote has them cause
-                                // duplicate ACKs of `recover` itself.
-                                Recovery::Timeout { recover } if ack_number > recover => {
-                                    self.recovery = Recovery::None
-                                }
-                                _ => {}
+                            if let Recovery::Fast { recover, .. } | Recovery::Timeout { recover } =
+                                self.recovery
+                                && ack_number >= recover
+                            {
+                                self.recovery = Recovery::None;
                             }
 
                             // Notify of fresh ACK
@@ -10790,6 +10786,7 @@ mod test {
     fn test_sack_with_window_update_is_a_dup_ack() {
         let mut s = socket_established();
         s.remote_mss = 3;
+        s.remote_has_sack = true;
         send!(s, time 0, ack_of(0));
         s.send_slice(FLIGHT).unwrap();
         for offset in (0..FLIGHT.len()).step_by(3) {
@@ -11264,6 +11261,7 @@ mod test {
     fn test_repeated_sack_range_is_no_dup_ack() {
         let mut s = socket_established();
         s.remote_mss = 3;
+        s.remote_has_sack = true;
         send!(s, time 0, ack_of(0));
         s.send_slice(b"aaabbb").unwrap();
         recv!(s, time 0, Ok(segment_at(0)));
@@ -11285,6 +11283,7 @@ mod test {
     fn test_no_fast_retransmit_for_segments_sent_again() {
         let mut s = socket_established();
         s.remote_mss = 3;
+        s.remote_has_sack = true;
         send!(s, time 0, ack_of(0));
         s.send_slice(FLIGHT).unwrap();
         for offset in (0..FLIGHT.len()).step_by(3) {
