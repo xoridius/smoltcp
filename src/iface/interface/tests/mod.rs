@@ -507,3 +507,33 @@ mod tcp_connections {
         assert_eq!(host.sockets.get::<Socket>(client).state(), State::Closed);
     }
 }
+
+#[cfg(all(
+    feature = "socket-dns",
+    feature = "medium-ip",
+    feature = "proto-ipv4",
+    feature = "alloc"
+))]
+#[test]
+fn dns_query_fails_after_its_timeout() {
+    use crate::socket::dns;
+
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    let server = IpAddress::v4(192, 168, 1, 2);
+    let handle = sockets.add(dns::Socket::new(&[server], vec![]));
+    let socket = sockets.get_mut::<dns::Socket>(handle);
+    let query = socket
+        .start_query(iface.context(), "example.com", DnsQueryType::A)
+        .unwrap();
+    let mut now = Instant::ZERO;
+    while let Some(at) = iface.poll_at(now, &sockets) {
+        now = at;
+        iface.poll(now, &mut device, &mut sockets);
+    }
+    assert_eq!(now, Instant::from_secs(10));
+    let socket = sockets.get_mut::<dns::Socket>(handle);
+    assert_eq!(
+        socket.get_query_result(query),
+        Err(dns::GetQueryResultError::Failed)
+    );
+}

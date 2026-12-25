@@ -560,7 +560,7 @@ impl<'a> Socket<'a> {
                 };
 
                 // Check timeout
-                if timeout < cx.now() {
+                if timeout <= cx.now() {
                     // DNS timeout
                     pq.timeout_at = Some(cx.now() + RETRANSMIT_TIMEOUT);
                     pq.retransmit_at = Instant::ZERO;
@@ -656,7 +656,10 @@ impl<'a> Socket<'a> {
             .iter()
             .flatten()
             .filter_map(|q| match &q.state {
-                State::Pending(pq) => Some(PollAt::Time(pq.retransmit_at)),
+                State::Pending(pq) => Some(PollAt::Time(
+                    pq.timeout_at
+                        .map_or(pq.retransmit_at, |timeout| timeout.min(pq.retransmit_at)),
+                )),
                 State::Completed(_) => None,
                 State::Failure => None,
             })
