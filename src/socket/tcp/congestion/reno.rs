@@ -73,6 +73,13 @@ impl Controller for Reno {
         }
     }
 
+    fn on_partial_ack(&mut self, len: usize) {
+        // RFC 6582 section 3.2: deflate the window by the amount of new data acknowledged, and add
+        // back one segment if that was at least one segment.
+        let retransmitted = if len >= self.mss { self.mss } else { 0 };
+        self.cwnd = (self.cwnd.saturating_sub(len) + retransmitted).max(self.mss);
+    }
+
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {

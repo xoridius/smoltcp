@@ -312,7 +312,6 @@ enum Timer {
     Retransmit {
         expires_at: Instant,
     },
-    FastRetransmit,
     ZeroWindowProbe {
         expires_at: Instant,
         delay: Duration,
@@ -344,7 +343,6 @@ impl Timer {
     fn should_retransmit(&self, timestamp: Instant) -> bool {
         match *self {
             Timer::Retransmit { expires_at } if timestamp >= expires_at => true,
-            Timer::FastRetransmit => true,
             _ => false,
         }
     }
@@ -373,7 +371,6 @@ impl Timer {
             } => PollAt::Ingress,
             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
             Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
-            Timer::FastRetransmit => PollAt::Now,
             Timer::Close { expires_at } => PollAt::Time(expires_at),
         }
     }
@@ -406,20 +403,13 @@ impl Timer {
 
     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
         match *self {
-            Timer::Idle { .. }
-            | Timer::FastRetransmit
-            | Timer::Retransmit { .. }
-            | Timer::ZeroWindowProbe { .. } => {
+            Timer::Idle { .. } | Timer::Retransmit { .. } | Timer::ZeroWindowProbe { .. } => {
                 *self = Timer::Retransmit {
                     expires_at: timestamp + delay,
                 }
             }
             Timer::Close { .. } => (),
         }
-    }
-
-    fn set_for_fast_retransmit(&mut self) {
-        *self = Timer::FastRetransmit
     }
 
     fn set_for_close(&mut self, timestamp: Instant) {
@@ -454,8 +444,26 @@ impl Timer {
     }
 
     fn is_retransmit(&self) -> bool {
-        matches!(self, Timer::Retransmit { .. } | Timer::FastRetransmit)
+        matches!(self, Timer::Retransmit { .. })
     }
+}
+
+/// Loss recovery. `recover` is SND.NXT at the time the loss was detected; the ACK that covers it
+/// ends the recovery.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Recovery {
+    None,
+    /// Fast recovery, RFC 6582. `retransmit` asks for the first unacknowledged segment to be sent
+    /// again.
+    Fast {
+        recover: TcpSeqNumber,
+        retransmit: bool,
+    },
+    /// The retransmission timer expired and everything is sent again, so duplicate ACKs do not
+    /// indicate another loss.
+    Timeout {
+        recover: TcpSeqNumber,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -554,8 +562,8 @@ pub struct Socket<'a> {
     /// The number of packets received directly after
     /// each other which have the same ACK number.
     local_rx_dup_acks: u8,
-    /// If a fast retransmit needs to occur
-    pending_fast_retransmit: bool,
+    /// Loss recovery.
+    recovery: Recovery,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -647,7 +655,7 @@ impl<'a> Socket<'a> {
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
-            pending_fast_retransmit: false,
+            recovery: Recovery::None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1015,6 +1023,7 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.recovery = Recovery::None;
 
         #[cfg(feature = "async")]
         {
@@ -1497,6 +1506,16 @@ impl<'a> Socket<'a> {
         } else {
             self.local_seq_next
         }
+    }
+
+    fn fast_retransmit_pending(&self) -> bool {
+        matches!(
+            self.recovery,
+            Recovery::Fast {
+                retransmit: true,
+                ..
+            }
+        )
     }
 
     fn cwnd_remaining(&self) -> usize {
@@ -2215,13 +2234,21 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
-                        self.timer.set_for_fast_retransmit();
+                    let in_flight = self.flight_size();
+                    if self.local_rx_dup_acks == 3 && self.recovery == Recovery::None {
                         net_debug!("started fast retransmit");
+                        self.recovery = Recovery::Fast {
+                            recover: self.local_seq_next,
+                            retransmit: true,
+                        };
+                        self.congestion_controller
+                            .inner_mut()
+                            .on_loss(cx.now(), in_flight);
+                        let rto = self.rtte.retransmission_timeout();
+                        self.timer.set_for_retransmit(cx.now(), rto);
                     }
 
                     // Notify of duplicate ACK
-                    let in_flight = self.flight_size();
                     self.congestion_controller.inner_mut().on_dup_ack(
                         cx.now(),
                         self.remote_mss,
@@ -2238,15 +2265,38 @@ impl<'a> Socket<'a> {
                     }
                     self.local_rx_last_ack = Some(ack_number);
 
-                    // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
-                    let new_flight_size = self.flight_size().saturating_sub(ack_len);
-                    self.congestion_controller.inner_mut().on_ack(
-                        cx.now(),
-                        ack_len,
-                        new_flight_size,
-                        &self.rtte,
-                    );
+
+                    match self.recovery {
+                        // RFC 6582 section 3.2: a partial ACK means that the segment after it was
+                        // lost too.
+                        Recovery::Fast { recover, .. } if ack_len > 0 && ack_number < recover => {
+                            self.recovery = Recovery::Fast {
+                                recover,
+                                retransmit: true,
+                            };
+                            self.congestion_controller
+                                .inner_mut()
+                                .on_partial_ack(ack_len);
+                        }
+                        _ => {
+                            if let Recovery::Fast { recover, .. } | Recovery::Timeout { recover } =
+                                self.recovery
+                                && ack_number >= recover
+                            {
+                                self.recovery = Recovery::None;
+                            }
+
+                            // Notify of fresh ACK
+                            let new_flight_size = self.flight_size().saturating_sub(ack_len);
+                            self.congestion_controller.inner_mut().on_ack(
+                                cx.now(),
+                                ack_len,
+                                new_flight_size,
+                                &self.rtte,
+                            );
+                        }
+                    }
                 }
             };
 
@@ -2271,7 +2321,7 @@ impl<'a> Socket<'a> {
 
         // update timers.
         match self.timer {
-            Timer::Retransmit { .. } | Timer::FastRetransmit => {
+            Timer::Retransmit { .. } => {
                 if ack_all {
                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
                     self.timer.set_for_idle(cx.now(), self.keep_alive);
@@ -2399,7 +2449,7 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if self.fast_retransmit_pending() {
             return true;
         }
 
@@ -2573,35 +2623,25 @@ impl<'a> Socket<'a> {
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
         } else if self.timer.should_retransmit(cx.now()) {
-            if let Timer::Retransmit { .. } = self.timer {
-                // If a retransmit timer expired, we should resend data starting at the last ACK.
-                net_debug!("retransmitting after rto");
+            // If a retransmit timer expired, we should resend data starting at the last ACK.
+            net_debug!("retransmitting after rto");
 
-                // Inform the congestion controller that we're retransmitting and should enter the slow start state
-                let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_rto(cx.now(), in_flight);
+            // Inform the congestion controller that we're retransmitting and should enter the slow start state
+            let in_flight = self.flight_size();
+            self.congestion_controller
+                .inner_mut()
+                .on_rto(cx.now(), in_flight);
 
-                // Rewind "last sequence number sent", as if we never
-                // had sent them. This will cause all data in the queue
-                // to be sent again.
-                self.remote_last_seq = self.local_seq_no;
+            // Rewind "last sequence number sent", as if we never
+            // had sent them. This will cause all data in the queue
+            // to be sent again.
+            self.remote_last_seq = self.local_seq_no;
+            self.recovery = Recovery::Timeout {
+                recover: self.local_seq_next,
+            };
 
-                // Inform RTTE, so that it can can handle RTO backoff
-                self.rtte.on_rto();
-            } else {
-                // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
-                net_debug!("retransmitting for fast-retransmit");
-
-                // Inform the congestion controller that we're doing a fast retransmit and should enter the fast recovery state
-                let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_loss(cx.now(), in_flight);
-
-                self.pending_fast_retransmit = true;
-            }
+            // Inform RTTE, so that it can can handle RTO backoff
+            self.rtte.on_rto();
 
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
                 // Start a zero-window probe timer, it will fire in the future and always send something
@@ -2739,7 +2779,7 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
+                let offset = if self.fast_retransmit_pending() {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
@@ -2901,7 +2941,12 @@ impl<'a> Socket<'a> {
         emit(cx, packet_meta, (ip_repr, repr))?;
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
-        self.pending_fast_retransmit = false;
+        if let Recovery::Fast { retransmit, .. } = &mut self.recovery
+            && mem::take(retransmit)
+        {
+            // Inform RTTE, so that it can avoid bogus measurements.
+            self.rtte.on_retransmit();
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -10433,5 +10478,164 @@ mod test {
             ..SEND_TEMPL
         });
         assert_eq!(s.send_queue(), 2);
+    }
+
+    // Loss recovery.
+
+    const FLIGHT: &[u8] = b"aaabbbcccdddeeefff";
+
+    /// Sends the six segments of `FLIGHT`, of which the remote reports the first one lost with
+    /// three duplicate ACKs.
+    fn socket_after_three_dup_acks() -> TestSocket {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, ack_of(0));
+        s.send_slice(FLIGHT).unwrap();
+        for offset in (0..FLIGHT.len()).step_by(3) {
+            recv!(s, time 0, Ok(segment_at(offset)));
+        }
+        for _ in 0..3 {
+            send!(s, time 1, ack_of(0));
+        }
+        s
+    }
+
+    fn ack_of(offset: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + offset),
+            ..SEND_TEMPL
+        }
+    }
+
+    fn segment_at(offset: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + offset,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &FLIGHT[offset..offset + 3],
+            ..RECV_TEMPL
+        }
+    }
+
+    #[test]
+    fn test_partial_ack_retransmits_next_hole() {
+        // The first, the third and the fourth segment are lost.
+        let mut s = socket_after_three_dup_acks();
+        recv!(s, time 2, [segment_at(0)]);
+        send!(s, time 3, ack_of(6));
+        recv!(s, time 3, [segment_at(6)]);
+        send!(s, time 4, ack_of(9));
+        recv!(s, time 4, [segment_at(9)]);
+        // Everything has arrived.
+        send!(s, time 5, ack_of(18));
+        recv_nothing!(s, time 5);
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+    }
+
+    #[test]
+    fn test_partial_ack_retransmits_fin() {
+        // The first segment and the FIN are lost.
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, ack_of(0));
+        s.send_slice(FLIGHT).unwrap();
+        for offset in (0..FLIGHT.len()).step_by(3) {
+            recv!(s, time 0, Ok(segment_at(offset)));
+        }
+        s.close();
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1 + 18,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, [fin]);
+        for _ in 0..3 {
+            send!(s, time 1, ack_of(0));
+        }
+        recv!(s, time 2, [segment_at(0)]);
+        send!(s, time 3, ack_of(18));
+        recv!(s, time 3, [fin]);
+        send!(s, time 4, ack_of(19));
+        assert_eq!(s.state, State::FinWait2);
+    }
+
+    #[test]
+    fn test_ack_before_fast_retransmit_cancels_it() {
+        // The segment was reordered, not lost, and its ACK arrives before the next dispatch.
+        let mut s = socket_after_three_dup_acks();
+        send!(s, time 1, ack_of(18));
+        recv_nothing!(s, time 1);
+        s.send_slice(b"xyz").unwrap();
+        recv!(s, time 2, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 18,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"xyz"[..],
+            ..RECV_TEMPL
+        }]);
+    }
+
+    #[test]
+    fn test_dup_acks_after_rto_are_not_a_loss() {
+        let mut s = socket_after_three_dup_acks();
+        recv!(s, time 1, [segment_at(0)]);
+        // The timer sends everything again, and the remote ACKs each segment that it already has.
+        for offset in (0..FLIGHT.len()).step_by(3) {
+            recv!(s, time 1001, Ok(segment_at(offset)));
+        }
+        send!(s, time 1002, ack_of(3));
+        for _ in 0..5 {
+            send!(s, time 1002, ack_of(3));
+        }
+        recv_nothing!(s, time 1002);
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn test_loss_reduces_window_before_next_ack() {
+        let mut s = socket_established_with_buffer_sizes(64 * 1024, 64);
+        let mss = 1000;
+        s.remote_mss = mss;
+        s.remote_win_len = 65535;
+        s.congestion_controller.inner_mut().set_mss(mss);
+        let ack = |offset| TcpRepr {
+            window_len: 65535,
+            ..ack_of(offset)
+        };
+        let send_all = |s: &mut TestSocket| {
+            let mut segments = 0;
+            loop {
+                let mut sent = false;
+                s.socket
+                    .dispatch(&mut s.cx, |_, _, _| {
+                        sent = true;
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                if !sent {
+                    return segments;
+                }
+                segments += 1;
+            }
+        };
+        s.send_slice(&[0; 60 * 1000]).unwrap();
+        send!(s, time 0, ack(0));
+        let mut acked = 0;
+        let mut in_flight = send_all(&mut s);
+        while in_flight < 16 {
+            acked += in_flight;
+            for n in acked - in_flight..acked {
+                send!(s, time 1, ack((n + 1) * mss));
+            }
+            in_flight = send_all(&mut s);
+        }
+        // One segment is reported lost, and the ACK of its late arrival comes in the same batch.
+        for _ in 0..3 {
+            send!(s, time 2, ack(acked * mss));
+        }
+        send!(s, time 2, ack((acked + in_flight) * mss));
+        let sent = send_all(&mut s);
+        assert!(sent < in_flight, "sent {sent} segments after {in_flight}");
     }
 }

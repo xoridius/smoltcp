@@ -29,6 +29,9 @@ pub(super) trait Controller {
     /// Fired after an inferred loss via three duplicate acks.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
+    /// Fired on an ACK of new data that does not end fast recovery. `on_ack` is not called for it.
+    fn on_partial_ack(&mut self, len: usize) {}
+
     fn pre_transmit(&mut self, now: Instant) {}
 
     fn post_transmit(&mut self, now: Instant, len: usize) {}
