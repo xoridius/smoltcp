@@ -4,7 +4,7 @@ set -eox pipefail
 
 export DEFMT_LOG=trace
 
-MSRV="1.91.0"
+MSRV="1.101.0"
 
 RUSTC_VERSIONS=(
     $MSRV
