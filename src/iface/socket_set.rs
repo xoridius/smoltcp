@@ -181,6 +181,7 @@ impl<'a> SocketSet<'a> {
     pub(crate) fn find_mut<T: AnySocket<'a>>(
         &mut self,
         hash: Option<u16>,
+        use_hint: bool,
         mut accepts: impl FnMut(&T) -> bool,
     ) -> Option<&mut T> {
         let mut accepts = |slot: &SocketStorage<'a>| {
@@ -190,7 +191,9 @@ impl<'a> SocketSet<'a> {
         };
         let hint = hash.map(|hash| &mut self.hints[hash as usize % HINTS]);
         let index = match &hint {
-            Some(hint) if self.sockets.get(**hint as usize).is_some_and(&mut accepts) => {
+            Some(hint)
+                if use_hint && self.sockets.get(**hint as usize).is_some_and(&mut accepts) =>
+            {
                 **hint as usize
             }
             _ => self.sockets.iter().position(accepts)?,

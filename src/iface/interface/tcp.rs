@@ -29,13 +29,12 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        // Only the socket of the connection accepts a segment with an ACK.
-        let hash = tcp_repr
-            .ack_number
-            .map(|_| tcp_repr.src_port ^ tcp_repr.dst_port);
-        if let Some(tcp_socket) =
-            sockets.find_mut::<Socket>(hash, |socket| socket.accepts(self, &ip_repr, &tcp_repr))
-        {
+        let hash = tcp_repr.src_port ^ tcp_repr.dst_port;
+        // These can belong to a new connection that uses the ports of an old one.
+        let use_hint = !matches!(tcp_repr.control, TcpControl::Syn | TcpControl::Rst);
+        if let Some(tcp_socket) = sockets.find_mut::<Socket>(Some(hash), use_hint, |socket| {
+            socket.accepts(self, &ip_repr, &tcp_repr)
+        }) {
             return tcp_socket
                 .process(self, &ip_repr, &tcp_repr)
                 .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));

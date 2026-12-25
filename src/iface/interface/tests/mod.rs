@@ -345,6 +345,19 @@ mod tcp_connections {
             while self.poll_once() == PollResult::SocketStateChanged {}
         }
 
+        /// Deliver what the clients send to the sockets of the host, and the replies.
+        fn exchange(&mut self, clients: &mut SocketSet<'static>) {
+            let (iface, device) = (&mut self.iface, &mut self.device);
+            iface.poll_egress(self.now, device, clients);
+            while iface.poll_ingress_single(self.now, device, &mut self.sockets)
+                != PollIngressSingleResult::None
+            {}
+            iface.poll_egress(self.now, device, &mut self.sockets);
+            while iface.poll_ingress_single(self.now, device, clients)
+                != PollIngressSingleResult::None
+            {}
+        }
+
         /// Return both ends of a new connection from `port`.
         fn connect(&mut self, port: u16) -> (SocketHandle, SocketHandle) {
             let buffer = || SocketBuffer::new(vec![0; 1024]);
@@ -448,5 +461,34 @@ mod tcp_connections {
             .poll_egress(host.now, &mut host.device, &mut host.sockets);
         let next = host.iface.poll_at(host.now, &host.sockets);
         assert_eq!(next, Some(host.now + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn port_is_used_again_while_the_old_connection_exists() {
+        let mut host = Host::new();
+        let buffer = || SocketBuffer::new(vec![0; 1024]);
+        let free = host.sockets.add(Socket::new(buffer(), buffer()));
+        let mut servers = vec![];
+        for _ in 0..2 {
+            // The remote forgets the first connection, and the second one gets the slot before it.
+            let mut clients = SocketSet::new(vec![]);
+            let mut client = Socket::new(buffer(), buffer());
+            client
+                .connect(host.iface.context(), (ADDR, 80), 50_000)
+                .unwrap();
+            clients.add(client);
+            let mut server = Socket::new(buffer(), buffer());
+            server.listen(80).unwrap();
+            servers.push(host.sockets.add(server));
+            for _ in 0..3 {
+                host.exchange(&mut clients);
+            }
+            let server = host.sockets.get::<Socket>(*servers.last().unwrap());
+            assert_eq!(server.state(), State::Established);
+            if servers.len() == 1 {
+                host.sockets.remove(free);
+            }
+        }
+        assert!(servers[1] < servers[0]);
     }
 }
