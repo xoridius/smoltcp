@@ -565,6 +565,8 @@ pub struct Socket<'a> {
     /// The number of packets received directly after
     /// each other which have the same ACK number.
     local_rx_dup_acks: u8,
+    /// The first SACK range of the last packet, if it is above its ACK number.
+    local_rx_last_sack: Option<(u32, u32)>,
     /// Loss recovery.
     recovery: Recovery,
 
@@ -675,6 +677,7 @@ impl<'a> Socket<'a> {
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
+            local_rx_last_sack: None,
             recovery: Recovery::None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -2292,13 +2295,13 @@ impl<'a> Socket<'a> {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
-            // RFC 6675 section 2: an ACK that reports data above it is a duplicate ACK, even if it
-            // carries data or changes the window.
-            let reports_gap = repr
-                .sack_ranges
-                .iter()
-                .flatten()
-                .any(|&(_, right)| TcpSeqNumber(right as i32) > ack_number);
+            // RFC 6675 section 2: an ACK that reports new data above it is a duplicate ACK, even if
+            // it carries data or changes the window. The first range contains the segment that
+            // arrived last (RFC 2018 section 4), and it is repeated until the gap closes.
+            let sack_range =
+                repr.sack_ranges[0].filter(|&(_, right)| TcpSeqNumber(right as i32) > ack_number);
+            let is_new_sack_range = sack_range.is_some() && sack_range != self.local_rx_last_sack;
+            self.local_rx_last_sack = sack_range;
 
             match self.local_rx_last_ack {
                 // Duplicate ACK if payload empty and ACK doesn't move send window ->
@@ -2307,7 +2310,10 @@ impl<'a> Socket<'a> {
                 Some(last_rx_ack)
                     if last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
-                        && (reports_gap || (repr.payload.is_empty() && !is_window_update)) =>
+                        && (is_new_sack_range
+                            || (sack_range.is_none()
+                                && repr.payload.is_empty()
+                                && !is_window_update)) =>
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -2344,6 +2350,9 @@ impl<'a> Socket<'a> {
                         in_flight,
                     );
                 }
+
+                // The gap is still open, and nothing new arrived behind it.
+                Some(last_rx_ack) if last_rx_ack == ack_number && sack_range.is_some() => {}
 
                 // No duplicate ACK means we reset the duplicate ACK count
                 // and notify the congestion controller of the fresh ACK
@@ -11239,5 +11248,26 @@ mod test {
         recv(&mut s, Instant::from_millis(1100), |repr| {
             assert_eq!(repr.unwrap().payload, b"abc")
         });
+    }
+
+    #[test]
+    fn test_repeated_sack_range_is_no_dup_ack() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, ack_of(0));
+        s.send_slice(b"aaabbb").unwrap();
+        recv!(s, time 0, Ok(segment_at(0)));
+        recv!(s, time 0, Ok(segment_at(3)));
+        // The remote sends data while the first segment is late.
+        let left = LOCAL_SEQ + 1 + 3;
+        for i in 0..5 {
+            send!(s, time 1, TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + i,
+                payload: &b"x"[..],
+                sack_ranges: [Some((left.0 as u32, (left + 3).0 as u32)), None, None],
+                ..ack_of(0)
+            });
+        }
+        assert_eq!(s.recovery, Recovery::None);
     }
 }
