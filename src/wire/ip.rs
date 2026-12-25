@@ -805,7 +805,7 @@ pub mod checksum {
             let (chunk, rest) = tail.split_at(64);
             let mut a: u64 = 0;
             let mut b: u64 = 0;
-            for stripe in chunk.chunks_exact(16) {
+            for stripe in chunk.as_chunks::<16>().0 {
                 let lo = u64::from_ne_bytes(stripe[..8].try_into().unwrap());
                 let hi = u64::from_ne_bytes(stripe[8..].try_into().unwrap());
                 a = add_carry_u64(a, lo);
