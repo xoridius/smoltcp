@@ -392,7 +392,7 @@ mod tcp_connections {
         host.send(b.1, b.0, b"from b");
         // Takes the slots of the first connection.
         let c = host.connect(50_000 + 2048);
-        assert_eq!(c.1, a.0);
+        assert_eq!((c.0, c.1), a);
         host.send(c.1, c.0, b"from c");
         host.send(b.0, b.1, b"to b");
     }
