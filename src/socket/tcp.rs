@@ -2888,7 +2888,10 @@ impl<'a> Socket<'a> {
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
                 let offset = if self.fast_retransmit_pending() {
-                    let size = effective_mss.min(self.tx_buffer.len());
+                    // Not more than was sent, unless the window allows it.
+                    let size = effective_mss
+                        .min(self.tx_buffer.len())
+                        .min(self.remote_win_len.max(self.flight_size()));
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
 
@@ -11298,5 +11301,28 @@ mod test {
             send!(s, time 1002, ack_of(FLIGHT.len()));
         }
         recv_nothing!(s, time 1002);
+    }
+
+    #[test]
+    fn test_fast_retransmit_stays_inside_the_window() {
+        let mut s = socket_established();
+        s.set_nagle_enabled(false);
+        s.remote_win_len = 4;
+        for _ in 0..4 {
+            s.send_slice(b"a").unwrap();
+            recv(&mut s, Instant::from_millis(0), |repr| {
+                assert_eq!(repr.unwrap().payload, b"a")
+            });
+        }
+        s.send_slice(b"bbbbbbbb").unwrap();
+        for _ in 0..4 {
+            send!(s, time 1, TcpRepr {
+                window_len: 4,
+                ..ack_of(0)
+            });
+        }
+        recv(&mut s, Instant::from_millis(1), |repr| {
+            assert_eq!(repr.unwrap().payload, b"aaaa")
+        });
     }
 }
