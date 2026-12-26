@@ -10,7 +10,7 @@ The fork serves many TCP connections in a process with little memory. The remote
 |---|---|---|
 | SND.NXT (`local_seq_next`) is separate from the transmit cursor (`remote_last_seq`), which goes back to SND.UNA after a timeout | ACKs and RSTs carried an old sequence number after a timeout, and an ACK of data that was never sent was accepted | `socket/tcp.rs` |
 | An in-window segment can fill a gap or deliver a FIN with an older ACK within MAX.SND.WND (RFC 5961) | Reordering in a two-way stream could stall it for a full retransmission timeout. The older ACK and window cannot change the sender | `process()` |
-| A close in SYN-RECEIVED waits for the SYN-ACK to be acknowledged. A reset ends the connection | The socket could skip its FIN or return to LISTEN after close | `close()`, `process()` |
+| A close in SYN-RECEIVED waits for the SYN-ACK to be acknowledged. A reset ends the connection | The socket could skip its FIN | `close()`, `process()` |
 | NewReno recovery (RFC 6582) with one reduction per loss episode and one MSS of credit per additional duplicate ACK (RFC 5681) | Multiple losses needed a timeout of 1 s. Counting the third ACK twice or using a large peer MSS could release the whole send queue | `socket/tcp.rs`, `congestion/` |
 | A new SACK counts even with data or a window update. A block covering more than two MSS can trigger fast retransmit (RFC 6675) | Reordered reports could delay recovery until the retransmission timeout. Repeated blocks could inflate the congestion window | `record_sack()`, `process()` |
 | The local MSS bounds the delayed ACK threshold | A large peer MSS could delay the ACK of two full segments | `immediate_ack_to_transmit()` |

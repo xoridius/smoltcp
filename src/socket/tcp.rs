@@ -2591,7 +2591,7 @@ impl<'a> Socket<'a> {
         let [last, earlier] = &mut self.local_rx_sacks;
         if earlier.1 == 0 {
             *earlier = *last;
-        } else {
+        } else if last.1 != 0 {
             earlier.0 = earlier.0.min(last.0);
             earlier.1 = earlier.1.max(last.1);
         }
@@ -11686,6 +11686,36 @@ mod test {
         s.close();
         recv(&mut s, Instant::from_secs(6), |p| {
             assert_eq!(p.unwrap().control, TcpControl::Fin)
+        });
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn new_sack_after_a_partial_ack_counts() {
+        let mss = BASE_MSS as usize;
+        let seq = |n: usize| (LOCAL_SEQ + 1 + n * mss).0 as u32;
+        let mut s = full_initial_window(true);
+        // The segments 3 and 6 are lost, and the others arrive in the order 5, 2, 0, 1, 7, 4, 8.
+        for (ack, start, end) in [
+            (0, 5, 6),
+            (0, 2, 3),
+            (1, 2, 3),
+            (3, 5, 6),
+            (3, 7, 8),
+            (3, 4, 6),
+            (3, 7, 9),
+        ] {
+            send!(
+                s,
+                TcpRepr {
+                    sack_ranges: [Some((seq(start), seq(end))), None, None],
+                    window_len: 65535,
+                    ..ack_of(ack * mss)
+                }
+            );
+        }
+        recv(&mut s, Instant::ZERO, |p| {
+            assert_eq!(p.unwrap().seq_number.0 as u32, seq(3))
         });
     }
 
