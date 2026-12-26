@@ -131,12 +131,14 @@ impl<T: AsRef<[u8]>> Packet<T> {
             return true;
         }
 
-        // From the RFC:
-        // > An all zero transmitted checksum value means that the transmitter
-        // > generated no checksum (for debugging or for higher level protocols
-        // > that don't care).
+        // RFC 768 permits an omitted checksum only on IPv4 (RFC 8200 section 8.1).
         if self.checksum() == 0 {
-            return true;
+            return match (src_addr, dst_addr) {
+                #[cfg(feature = "proto-ipv4")]
+                (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => true,
+                #[cfg(feature = "proto-ipv6")]
+                _ => false,
+            };
         }
 
         let data = self.buffer.as_ref();
@@ -246,14 +248,8 @@ impl Repr {
         if packet.dst_port() == 0 {
             return Err(Error);
         }
-        // Valid checksum is expected...
         if checksum_caps.udp.rx() && !packet.verify_checksum(src_addr, dst_addr) {
-            match (src_addr, dst_addr) {
-                // ... except on UDP-over-IPv4, where it can be omitted.
-                #[cfg(feature = "proto-ipv4")]
-                (&IpAddress::Ipv4(_), &IpAddress::Ipv4(_)) if packet.checksum() == 0 => (),
-                _ => return Err(Error),
-            }
+            return Err(Error);
         }
 
         Ok(Repr {
@@ -497,5 +493,15 @@ mod test {
         )
         .unwrap();
         assert_eq!(repr, packet_repr());
+    }
+
+    #[cfg(feature = "proto-ipv6")]
+    #[test]
+    fn ipv6_requires_checksum() {
+        let source = IpAddress::v6(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let dest = IpAddress::v6(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+        let bytes = [0, 1, 0, 2, 0, 8, 0, 0];
+        let packet = Packet::new_checked(&bytes[..]).unwrap();
+        assert!(Repr::parse(&packet, &source, &dest, &ChecksumCapabilities::default()).is_err());
     }
 }
