@@ -2781,9 +2781,12 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
         } else if self.timer.should_close(cx.now()) {
-            // If we have spent enough time in the TIME-WAIT state, close the socket.
+            // If we have spent enough time in the TIME-WAIT state, close the socket. The
+            // application can still read what it has not read yet.
             tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
+            self.set_state(State::Closed);
+            self.timer = Timer::new();
+            self.tuple = None;
             return Ok(());
         } else {
             return Ok(());
@@ -6075,6 +6078,38 @@ mod test {
                 expires_at: Instant::from_secs(5) + CLOSE_DELAY
             }
         );
+    }
+
+    #[test]
+    fn test_time_wait_timeout_keeps_unread_data() {
+        let mut s = socket_fin_wait_2();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                payload: b"abc",
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3 + 1),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.state, State::TimeWait);
+        recv_nothing!(s, time 60_000);
+        assert_eq!(s.state, State::Closed);
+        assert_eq!(
+            s.recv(|data| (data.len(), data.to_vec())),
+            Ok(b"abc".to_vec())
+        );
+        assert_eq!(s.recv(|_| (0, ())), Err(RecvError::Finished));
     }
 
     #[test]
