@@ -1380,6 +1380,15 @@ impl<'a> Socket<'a> {
         self.tx_buffer.shrink();
     }
 
+    /// Release the memory of the receive buffer if it holds nothing. Its capacity, and the window,
+    /// stay.
+    #[cfg(feature = "socket-tcp-dynamic-buffer")]
+    pub fn release_recv_buffer(&mut self) {
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.release();
+        }
+    }
+
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
@@ -1395,8 +1404,11 @@ impl<'a> Socket<'a> {
         }
 
         #[cfg(feature = "socket-tcp-dynamic-buffer")]
-        if self.tx_buffer.is_full() {
-            self.tx_buffer.grow();
+        {
+            if self.tx_buffer.is_full() {
+                self.tx_buffer.grow();
+            }
+            self.tx_buffer.allocate();
         }
 
         let old_length = self.tx_buffer.len();
@@ -2475,6 +2487,8 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        self.rx_buffer.allocate();
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
         debug_assert!(len_written == payload_len);
 
@@ -11135,6 +11149,24 @@ mod test {
             assert_eq!(s.send_queue(), 1000);
             drop(s);
             assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn a_buffer_without_storage_takes_a_full_window() {
+            let mut s = socket(&MemoryPool::new(1 << 20));
+            // Data after a gap has storage, although the buffer is empty.
+            send(&mut s, Instant::ZERO, &data(1000, &[2; 3000]));
+            s.release_recv_buffer();
+            send(&mut s, Instant::ZERO, &data(0, &[1; 1000]));
+            let mut received = [0; 5000];
+            assert_eq!(s.recv_slice(&mut received), Ok(4000));
+            assert_eq!(received[..1000], [1; 1000]);
+            assert_eq!(received[1000..4000], [2; 3000]);
+            let window = window(&mut s, 0);
+
+            s.release_recv_buffer();
+            send!(s, data(4000, &vec![3; window]));
+            assert_eq!(s.recv_queue(), window);
         }
 
         #[test]

@@ -33,7 +33,8 @@ pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
     read_at: usize,
     length: usize,
-    /// How the storage may grow. `None` if its size is fixed.
+    /// How the storage may grow. `None` if its size is fixed. A growing buffer can have no storage
+    /// while it is empty.
     #[cfg(feature = "socket-tcp-dynamic-buffer")]
     growth: Option<Growth>,
 }
@@ -72,6 +73,10 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
+        #[cfg(feature = "socket-tcp-dynamic-buffer")]
+        if let Some(growth) = &self.growth {
+            return growth.charge.octets();
+        }
         self.storage.len()
     }
 
@@ -182,13 +187,32 @@ impl RingBuffer<'_, u8> {
     pub(crate) fn shrink(&mut self) {
         if let Some(&Growth { initial, .. }) = self.growth.as_ref()
             && self.is_empty()
-            && initial < self.capacity()
         {
-            self.set_capacity(initial);
+            self.release();
+            if initial < self.capacity() {
+                self.set_capacity(initial);
+            }
         }
     }
 
-    /// Replace the storage. A smaller capacity is only allowed if the buffer is empty.
+    /// Give the storage back, but keep the capacity. The buffer must be empty, also behind its end.
+    pub(crate) fn release(&mut self) {
+        if self.growth.is_some() {
+            debug_assert!(self.is_empty());
+            self.storage = Vec::new().into();
+            self.read_at = 0;
+        }
+    }
+
+    /// Get storage for the whole capacity. This comes before a write.
+    pub(crate) fn allocate(&mut self) {
+        if self.storage.is_empty() && self.growth.is_some() {
+            self.storage = alloc::vec![0; self.capacity()].into();
+        }
+    }
+
+    /// Change the capacity, and the storage if there is any. A smaller capacity is only allowed
+    /// without storage.
     ///
     /// This fails if the pool does not allow the new capacity.
     fn set_capacity(&mut self, capacity: usize) -> bool {
@@ -199,16 +223,16 @@ impl RingBuffer<'_, u8> {
         {
             return false;
         }
-        let mut storage = Vec::with_capacity(capacity);
-        if capacity > self.capacity() {
+        if !self.storage.is_empty() {
+            let mut storage = Vec::with_capacity(capacity);
             // Also copy the unallocated part, where TCP keeps out-of-order data.
             let (end, start) = self.storage.split_at(self.read_at);
             storage.extend_from_slice(start);
             storage.extend_from_slice(end);
+            storage.resize(capacity, 0);
+            self.storage = storage.into();
+            self.read_at = 0;
         }
-        storage.resize(capacity, 0);
-        self.storage = storage.into();
-        self.read_at = 0;
         true
     }
 }
@@ -910,6 +934,7 @@ mod test {
         #[test]
         fn growth_keeps_all_octets_in_place() {
             let mut ring = RingBuffer::new_dynamic(4096, 8192, MemoryPool::new(1 << 20));
+            ring.allocate();
             // Move the start to the middle, so that the content wraps around.
             assert_eq!(ring.enqueue_slice(&[0; 3000]), 3000);
             ring.dequeue_allocated(3000);
@@ -935,6 +960,7 @@ mod test {
             a.grow();
             assert_eq!(a.capacity(), 16384);
             // Not empty: nothing is released.
+            a.allocate();
             a.enqueue_slice(b"x");
             a.shrink();
             assert_eq!(pool.used(), 32768);

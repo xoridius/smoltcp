@@ -52,6 +52,10 @@ impl Charge {
         Charge { pool, octets: 0 }
     }
 
+    pub fn octets(&self) -> usize {
+        self.octets
+    }
+
     /// Whether [`resize`](Self::resize) to a larger size would succeed.
     pub fn can_resize(&self, octets: usize) -> bool {
         octets <= MIN_CAPACITY || self.pool.used() + (octets - self.octets) <= self.pool.budget()

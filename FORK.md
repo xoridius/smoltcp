@@ -20,13 +20,14 @@ The fork serves many TCP connections in a process with little memory. The remote
 | The ACK in TIME-WAIT is not delayed | The application can remove the socket before the timer expires | `delayed_ack_expired()` |
 | At the end of TIME-WAIT, unread data stays | The socket was reset, and an application that reads slowly lost the end of the data | `dispatch()` |
 | The timer for zero window probes stops when all data is acknowledged | If the window stayed closed, `poll_at` returned `Now` for ever and each poll sent an ACK | `process()` |
-| Feature `socket-tcp-dynamic-buffer`: `Socket::new_dynamic`, `DynamicBufferConfig`, `MemoryPool`, `Socket::shrink_send_buffer` | An idle connection holds 4 KiB instead of its largest buffers | `storage/memory_pool.rs`, `storage/ring_buffer.rs`, hooks in `socket/tcp.rs` |
+| Feature `socket-tcp-dynamic-buffer`: `Socket::new_dynamic`, `DynamicBufferConfig`, `MemoryPool`, `Socket::shrink_send_buffer`, `Socket::release_recv_buffer` | An idle connection holds no buffer instead of its largest ones | `storage/memory_pool.rs`, `storage/ring_buffer.rs`, hooks in `socket/tcp.rs` |
 | `accepts`, `process`, `dispatch`, `poll_at`, `rst_reply` and `window_to_update` of `tcp::Socket` are public, with `socket::PollAt` | `Interface::poll` compares every segment with every socket and asks every socket on every poll. A caller with a hash table and a queue of the changed sockets does neither | `socket/tcp.rs`, `socket/mod.rs` |
 
 ## Rules that must hold
 
 - `remote_last_seq <= local_seq_next`. ACKs are checked against `local_seq_next`.
-- The storage of a growing buffer changes only in `RingBuffer::set_capacity`, which also changes its charge. Dropping the buffer returns the charge.
+- The capacity of a growing buffer changes only in `RingBuffer::set_capacity`, which also changes its charge. Dropping the buffer returns the charge.
+- An empty buffer can have no storage, but its capacity, its charge and the window stay. Before a write, `RingBuffer::allocate` gets the storage again.
 - The receive buffer of an open connection never shrinks, because the right edge of the window must not move left. The window scale follows from its largest size.
 - Every buffer may hold 4096 octets, even if the pool is exhausted. So the pool can exceed its budget by at most 8 KiB per connection.
 
