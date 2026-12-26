@@ -18,6 +18,7 @@ The fork serves many TCP connections in a process with little memory. The remote
 | Payload after the remote's FIN is ignored | It was delivered to the application | `process()` |
 | LAST-ACK processes window updates while data is queued | The end of a response could wait for 60 s | `process()` |
 | The ACK in TIME-WAIT is not delayed | The application can remove the socket before the timer expires | `delayed_ack_expired()` |
+| At the end of TIME-WAIT, unread data stays | The socket was reset, and an application that reads slowly lost the end of the data | `dispatch()` |
 | The timer for zero window probes stops when all data is acknowledged | If the window stayed closed, `poll_at` returned `Now` for ever and each poll sent an ACK | `process()` |
 | Feature `socket-tcp-dynamic-buffer`: `Socket::new_dynamic`, `DynamicBufferConfig`, `MemoryPool`, `Socket::shrink_send_buffer` | An idle connection holds 4 KiB instead of its largest buffers | `storage/memory_pool.rs`, `storage/ring_buffer.rs`, hooks in `socket/tcp.rs` |
 | `accepts`, `process`, `dispatch`, `poll_at`, `rst_reply` and `window_to_update` of `tcp::Socket` are public, with `socket::PollAt` | `Interface::poll` compares every segment with every socket and asks every socket on every poll. A caller with a hash table and a queue of the changed sockets does neither | `socket/tcp.rs`, `socket/mod.rs` |
