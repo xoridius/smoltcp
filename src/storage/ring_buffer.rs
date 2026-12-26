@@ -205,26 +205,37 @@ impl RingBuffer<'_, u8> {
     }
 
     /// Get storage for the whole capacity. This comes before a write.
-    pub(crate) fn allocate(&mut self) {
+    #[must_use]
+    pub(crate) fn allocate(&mut self) -> bool {
         if self.storage.is_empty() && self.growth.is_some() {
-            self.storage = alloc::vec![0; self.capacity()].into();
+            let mut storage = Vec::new();
+            if storage.try_reserve_exact(self.capacity()).is_err() {
+                return false;
+            }
+            storage.resize(self.capacity(), 0);
+            self.storage = storage.into();
         }
+        true
     }
 
     /// Change the capacity, and the storage if there is any. A smaller capacity is only allowed
     /// without storage.
     ///
-    /// This fails if the pool does not allow the new capacity.
+    /// This fails if the pool or allocator denies growth.
     fn set_capacity(&mut self, capacity: usize) -> bool {
-        if !self
-            .growth
-            .as_mut()
-            .is_some_and(|growth| growth.charge.resize(capacity))
-        {
+        let Some(growth) = &mut self.growth else {
+            return false;
+        };
+        if !growth.charge.resize(capacity) {
             return false;
         }
         if !self.storage.is_empty() {
-            let mut storage = Vec::with_capacity(capacity);
+            debug_assert!(capacity >= self.storage.len());
+            let mut storage = Vec::new();
+            if storage.try_reserve_exact(capacity).is_err() {
+                growth.charge.resize(self.storage.len());
+                return false;
+            }
             // Also copy the unallocated part, where TCP keeps out-of-order data.
             let (end, start) = self.storage.split_at(self.read_at);
             storage.extend_from_slice(start);
@@ -934,7 +945,7 @@ mod test {
         #[test]
         fn growth_keeps_all_octets_in_place() {
             let mut ring = RingBuffer::new_dynamic(4096, 8192, MemoryPool::new(1 << 20));
-            ring.allocate();
+            assert!(ring.allocate());
             // Move the start to the middle, so that the content wraps around.
             assert_eq!(ring.enqueue_slice(&[0; 3000]), 3000);
             ring.dequeue_allocated(3000);
@@ -960,7 +971,7 @@ mod test {
             a.grow();
             assert_eq!(a.capacity(), 16384);
             // Not empty: nothing is released.
-            a.allocate();
+            assert!(a.allocate());
             a.enqueue_slice(b"x");
             a.shrink();
             assert_eq!(pool.used(), 32768);
@@ -971,6 +982,29 @@ mod test {
             a = buffer(1024);
             assert_eq!(pool.used(), 16384 + 1024);
             drop((a, b));
+            assert_eq!(pool.used(), 0);
+        }
+
+        #[test]
+        fn failed_growth_keeps_bytes_and_refunds_the_pool() {
+            let pool = MemoryPool::new(usize::MAX);
+            let mut ring = RingBuffer::new_dynamic(4096, usize::MAX, pool.clone());
+            assert!(ring.allocate());
+            ring.enqueue_slice(b"abc");
+            // Above isize::MAX, reservation always fails, independent of the allocator.
+            assert!(!ring.set_capacity(usize::MAX));
+            assert_eq!(ring.capacity(), 4096);
+            assert_eq!(pool.used(), 4096);
+            assert_eq!(ring.dequeue_many(3), b"abc");
+        }
+
+        #[test]
+        fn failed_first_allocation_leaves_the_buffer_empty() {
+            let pool = MemoryPool::new(usize::MAX);
+            let mut ring = RingBuffer::new_dynamic(usize::MAX, usize::MAX, pool.clone());
+            assert!(!ring.allocate());
+            assert!(ring.is_empty());
+            drop(ring);
             assert_eq!(pool.used(), 0);
         }
 
